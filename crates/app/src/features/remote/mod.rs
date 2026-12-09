@@ -455,9 +455,9 @@ impl Remote {
     }
 
     /// Whether an update of this machine's server is pending: the one
-    /// running is older than the app and only goes once it is idle, so its
-    /// sessions come back in the server the app ships. Configuration › App
-    /// says so, and a server that isn't older clears it.
+    /// running is older than the app and the app doesn't stop it, so it
+    /// serves until its owner replaces it. Configuration › App says so, and
+    /// a server that isn't older clears it.
     #[allow(dead_code)] // No screen reads it yet: Configuration › App shows it next.
     pub fn server_update_pending(&self) -> bool {
         self.machines

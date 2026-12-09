@@ -106,7 +106,7 @@ pub struct Machine {
     terminal_refresh: u64,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
-    /// Its server is older than the app and only goes once it is idle, so an
+    /// Its server is older than the app and this app doesn't stop it, so an
     /// update of this machine's server is pending: Configuration › App says
     /// so (`Remote::server_update_pending`), until a server that isn't older
     /// answers.
@@ -664,8 +664,8 @@ async fn serve(
 /// host: it is asked for its sessions, the host for the machine list, and
 /// the tabs following them attach again. The execs its runner sends over
 /// it, whose answers whoever reads it gives them ([`serve`]). `update_pending`
-/// says its server is older and only goes once it is idle, which it no
-/// longer is once one that isn't older answers.
+/// says its server is older and that the app stops none of them: this one's
+/// owner updates it, and a server that isn't older clears it once it answers.
 fn attached(
     fingerprint: &str,
     connection: Arc<Connection>,
@@ -1708,9 +1708,9 @@ pub fn follow(
 /// server program the app ships with. With its server's `hello` (a paired
 /// host's comes over TLS from its pairing host, with the same capabilities
 /// and without the machine list's role), and whether an update of this
-/// machine's server is pending: an older server here goes once it is idle,
-/// and only this machine's server is ever replaced, so another machine's is
-/// left as it is.
+/// machine's server is pending: an older server here is asked to retire
+/// when it can and is never stopped by the app, and only this machine's
+/// server is ever replaced, so another machine's is left as it is.
 pub(super) fn reach(
     target: &Saved,
     identity: Option<&Identity>,
