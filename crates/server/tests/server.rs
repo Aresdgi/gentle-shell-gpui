@@ -2451,6 +2451,87 @@ fn a_running_exec_holds_the_retire_until_it_ends() {
     retires_after_the_window(&scratch, &client, &session, since);
 }
 
+/// A running sign-in helper holds the retire, as a shell does: it is a
+/// program of the server's machine. Closing it starts a fresh window, and
+/// only after that one does the server stop.
+#[test]
+fn a_running_sign_in_helper_holds_the_retire_until_it_closes() {
+    let scratch = Scratch::new("qlogin");
+    let (client, _agent) = sign_in_client(&scratch);
+    client.send(&relay::login_open("s1")).unwrap();
+    assert_eq!(login_reply(&client, "s1"), relay::login_opened("s1"));
+    assert_eq!(helper_wrote(&client, "s1"), json!({"type": "ready"}));
+    // Long enough that the silence since the server started has passed: a
+    // server that didn't count the helper would stop now.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // Past the window, with its helper still running: it serves on.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    assert_serving(&scratch);
+    let since = std::time::Instant::now();
+    client.send(&relay::login_close("s1")).unwrap();
+    let seen = until_closed(&client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than one window: it reused silence from before {seen:?}"
+    );
+    server_is_gone(&scratch);
+}
+
+/// A shell that ends by itself is the last work the retire waited for: with
+/// no further input, the server looks again a window later, starts the
+/// window over from there, and stops within about two windows of the exit.
+#[test]
+fn a_shell_that_ends_by_itself_lets_the_retire_go_ahead() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let scratch = Scratch::new("qexit");
+    let (client, session) = attached(&scratch);
+    let project = scratch.project().join("project");
+    client
+        .send(&json!({"type": "terminal_open", "id": "t1", "cwd": project, "rows": 24, "cols": 80}))
+        .unwrap();
+    let terminal = next(&client, "terminal_opened")["terminal"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Long enough that the silence since the server started has passed.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    assert_serving(&scratch);
+    // Its shell ends on its own: no message of ours follows, and nothing of
+    // the agent's comes to look again in its place.
+    let since = std::time::Instant::now();
+    let exit = json!({"type":"terminal_input", "id":"i", "terminal":terminal,
+        "data":STANDARD.encode("exit\n")});
+    client.send(&exit).unwrap();
+    let seen = until_closed(&client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than the window it waited for {seen:?}"
+    );
+    assert!(
+        elapsed <= 2 * QUIET + Duration::from_secs(2),
+        "EOF after {elapsed:?}, past the two windows a look each one takes"
+    );
+    server_is_gone(&scratch);
+    let again = scratch.client();
+    again.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(
+        next(&again, "sessions")["sessions"][0]["id"],
+        session,
+        "the session did not come back"
+    );
+}
+
 /// Without `when`, `stop_server` stops at once as it always did: a turn
 /// running is cut, and the session still comes back with its id.
 #[test]

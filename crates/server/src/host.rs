@@ -489,17 +489,46 @@ fn quiet_window() -> Duration {
 /// (`quiet_window`).
 const QUIET: Duration = Duration::from_secs(60);
 
+/// Why a retire already decided refuses what would run a program here or
+/// reach an agent: it would be cut by the stop.
+const STOPPING: &str = "the server is stopping";
+
 /// What the retire a client asked for does at this moment.
 enum Retire {
     /// Nobody asked, or there is nothing left to wait for that an end brings
-    /// on by itself (an agent's last record, an answer, a terminal closing,
-    /// an `exec` ending): no timer.
+    /// on by itself (an agent's last record, an answer, a close): no timer.
     Nothing,
     /// It stops: the retire takes effect now.
     Stopped,
-    /// Nothing is left but the quiet window, whose end is this far away:
-    /// looked at again then.
+    /// Looked at again this far from now: the end of the quiet window, or,
+    /// while a program runs here, a window from now (`retire_step`).
     Wait(Duration),
+}
+
+/// A program being started here for a client (`State::starting`, the
+/// terminal sessions in `crate::terminal`, the sign-in helpers in
+/// `crate::login`): counted under the lock the retire is decided in, before
+/// it starts, and dropped once it is where the retire sees it run, so
+/// nothing is admitted and then cut. That lock is what refuses it, too, once
+/// the retire is decided.
+struct Starting(Arc<Server>);
+
+impl Starting {
+    /// Count a program about to start; `Err` once the retire is decided.
+    fn start(server: &Arc<Server>) -> Result<Self, String> {
+        let mut state = server.state.lock().unwrap();
+        if state.stopping {
+            return Err(STOPPING.into());
+        }
+        state.starting += 1;
+        Ok(Self(server.clone()))
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().starting -= 1;
+    }
 }
 
 /// An `exec` that runs (`State::execs`): made before its thread is, and
@@ -509,9 +538,14 @@ enum Retire {
 struct Executing(Arc<Server>);
 
 impl Executing {
-    fn start(server: &Arc<Server>) -> Self {
-        server.state.lock().unwrap().execs += 1;
-        Self(server.clone())
+    /// Count the `exec` about to run; `Err` once the retire is decided.
+    fn start(server: &Arc<Server>) -> Result<Self, String> {
+        let mut state = server.state.lock().unwrap();
+        if state.stopping {
+            return Err(STOPPING.into());
+        }
+        state.execs += 1;
+        Ok(Self(server.clone()))
     }
 }
 
@@ -540,9 +574,15 @@ struct State {
     quiet_since: Instant,
     /// The re-check waiting for the quiet window to end, while one waits.
     quiet_recheck: Option<mpsc::Sender<()>>,
-    /// A terminal session was open at the last look: one that ended since
-    /// then starts a fresh window, as closing one does (`apply_retire`).
+    /// A terminal session was open, and a sign-in helper ran, at the last
+    /// look: one that ended since then starts a fresh window, as closing it
+    /// does (`apply_retire`).
     terminal_open: bool,
+    helper_open: bool,
+    /// Programs admitted here and not yet where the retire sees them run
+    /// (`Starting`): a terminal being opened, a sign-in helper being
+    /// started. Each runs on, or ends, before this drops.
+    starting: usize,
     /// `exec`s running (`Server::exec`): each runs a program of this
     /// machine's owner until it ends, so the server isn't idle.
     execs: usize,
@@ -558,6 +598,8 @@ impl Default for State {
             quiet_since: Instant::now(),
             quiet_recheck: None,
             terminal_open: false,
+            helper_open: false,
+            starting: 0,
             execs: 0,
         }
     }
@@ -822,16 +864,23 @@ impl State {
 
     /// What the retire a client asked for (`stop_server` with `"when":"idle"`)
     /// does now: it takes effect when nothing is left to cut (no session with
-    /// anything going, no `exec` running (`execs`), no terminal session open
-    /// (`terminals`)) and no agent has written, and no client admitted a
-    /// command, for `quiet`. Read under this lock, the one that admits
-    /// commands and notes their answers, so nothing is admitted and then cut
-    /// by a decision made before it.
-    fn retire_step(&mut self, quiet: Duration, terminals: bool) -> Retire {
+    /// anything going, no program running here or starting: `programs` counts
+    /// `exec`s, terminals and sign-in helpers, see `Server::programs`) and no
+    /// agent has written, and no client admitted a command, for `quiet`. Read
+    /// under this lock, the one that admits commands and notes their answers,
+    /// so nothing is admitted and then cut by a decision made before it.
+    fn retire_step(&mut self, quiet: Duration, programs: bool) -> Retire {
         if !self.retiring || self.stopping {
             return Retire::Nothing;
         }
-        if terminals || self.execs > 0 || self.sessions.iter().any(Session::busy) {
+        // A program here holds the retire. A look each window is what
+        // notices one that ends without telling anyone its life changed (a
+        // shell that exits by itself, a helper whose output ends): it starts
+        // the window over then, and the retire goes a full one after it.
+        if programs {
+            return Retire::Wait(quiet);
+        }
+        if self.sessions.iter().any(Session::busy) {
             return Retire::Nothing;
         }
         let waited = self.quiet_since.elapsed();
@@ -1198,8 +1247,10 @@ impl Server {
         if let Some(terminals) = &self.terminals {
             terminals.detach(number);
         }
-        // Its sign-in helpers stop with it.
+        // Its sign-in helpers stop with it: a fresh window from here, as
+        // from closing one.
         self.logins.detach(number);
+        self.apply_retire();
         self.state
             .lock()
             .unwrap()
@@ -1214,21 +1265,27 @@ impl Server {
         }
     }
 
-    /// Whether a terminal session is open ([`crate::terminal`]): its shell
-    /// runs, so nothing is idle. Read while the retire's own lock is held:
-    /// it is a counter, never the registry's lock, which a close holds
-    /// while it reaps a shell.
+    /// Whether a terminal session is open and whether a sign-in helper runs
+    /// ([`crate::terminal`], [`crate::login`]): each is a program of this
+    /// machine, so the server isn't idle while one does. Read while the
+    /// retire's own lock is held, and never waiting on more than a look: a
+    /// counter for terminals (never their registry's lock, which a close
+    /// holds while it reaps a shell), the list for helpers (which ends
+    /// outside that lock).
     #[cfg(unix)]
-    fn terminals_open(&self) -> bool {
-        self.terminals
-            .as_ref()
-            .is_some_and(crate::terminal::Terminals::any_open)
+    fn programs(&self) -> (bool, bool) {
+        (
+            self.terminals
+                .as_ref()
+                .is_some_and(crate::terminal::Terminals::any_open),
+            self.logins.any_open(),
+        )
     }
 
     /// Windows has no terminal sessions.
     #[cfg(not(unix))]
-    fn terminals_open(&self) -> bool {
-        false
+    fn programs(&self) -> (bool, bool) {
+        (false, self.logins.any_open())
     }
 
     /// Wake the accept loop, blocked on the endpoint: one more connection,
@@ -1242,15 +1299,17 @@ impl Server {
     fn apply_retire(self: &Arc<Self>) {
         let (stopped, wait) = {
             let mut state = self.state.lock().unwrap();
-            let terminals = self.terminals_open();
-            // A terminal that ended since the last look starts the window
-            // over, as closing one does: the retire waits a full one after
-            // the last shell ended, not the silence from before it.
-            if state.terminal_open && !terminals {
+            let (terminals, helpers) = self.programs();
+            // A terminal or a sign-in helper that ended since the last look
+            // starts the window over, as closing it does: the retire waits a
+            // full one after the last one ended, not the silence from before.
+            if (state.terminal_open && !terminals) || (state.helper_open && !helpers) {
                 state.stirred();
             }
             state.terminal_open = terminals;
-            match state.retire_step(self.quiet, terminals) {
+            state.helper_open = helpers;
+            let programs = terminals || helpers || state.starting > 0 || state.execs > 0;
+            match state.retire_step(self.quiet, programs) {
                 Retire::Stopped => {
                     state.quiet_recheck = None;
                     (true, None)
@@ -1682,6 +1741,14 @@ impl Server {
                 }
                 #[cfg(unix)]
                 if let Some(terminals) = &self.terminals {
+                    // Opening one counts a program before its shell starts
+                    // (`Starting`): a retire already decided refuses it. Only
+                    // an open or a close changes what a retire waits for.
+                    let (opening, changes) = match &message {
+                        DeviceMessage::TerminalOpen { .. } => (Some(Starting::start(self)?), true),
+                        DeviceMessage::TerminalClose { .. } => (None, true),
+                        _ => (None, false),
+                    };
                     let connection = self
                         .state
                         .lock()
@@ -1690,10 +1757,10 @@ impl Server {
                         .map(|client| client.connection.clone())
                         .ok_or("terminal connection is closed")?;
                     let reply = terminals.act(number, &connection, message);
-                    // A terminal that opened or ended changes what a retire
-                    // waits for: looking again starts the window over from
-                    // an end, and finds nothing left to wait for otherwise.
-                    self.apply_retire();
+                    drop(opening);
+                    if changes {
+                        self.apply_retire();
+                    }
                     return reply;
                 }
                 Err("terminal sessions are unavailable".into())
@@ -1876,7 +1943,7 @@ impl Server {
             // Running a program here is the owner's (`Via::runs_programs`).
             DeviceMessage::Exec { id, exec } => {
                 if via().is_some_and(Via::runs_programs) {
-                    Ok(self.exec(number, id, exec))
+                    self.exec(number, id, exec)
                 } else {
                     Ok(Some(wire::exec_error(&id, NOT_OWNER_EXEC)))
                 }
@@ -1941,7 +2008,15 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
-                self.logins.open(number, &id, connection).map(|()| None)
+                // A helper is a program here: counted before it starts, and
+                // refused once the retire is decided (`Starting`).
+                let opening = Starting::start(self)?;
+                let opened = self.logins.open(number, &id, connection);
+                drop(opening);
+                opened?;
+                // It runs: a look finds it, and one of its end.
+                self.apply_retire();
+                Ok(None)
             }
             DeviceMessage::LoginInput { id, request } => {
                 if !via().is_some_and(Via::runs_programs) {
@@ -1953,7 +2028,10 @@ impl Server {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.close(number, &id).map(|()| None)
+                self.logins.close(number, &id)?;
+                // One ended: a fresh window from here, as for a terminal.
+                self.apply_retire();
+                Ok(None)
             }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
@@ -1977,13 +2055,20 @@ impl Server {
 
     /// Run `exec` for client `number` on a thread of its own, so its other
     /// messages go on meanwhile, and answer it under `id` once it ends;
-    /// `exec_error` now when no thread can run it. It is stopped when the
+    /// `exec_error` now when no thread can run it, and why not when the
+    /// retire is already decided ([`STOPPING`]). It is stopped when the
     /// client's connection closes (it left, or was revoked).
-    fn exec(self: &Arc<Self>, number: u64, id: String, exec: wire::Exec) -> Option<Value> {
+    fn exec(
+        self: &Arc<Self>,
+        number: u64,
+        id: String,
+        exec: wire::Exec,
+    ) -> Result<Option<Value>, String> {
         let answer_id = id.clone();
         // Counted from here, under the lock the retire is decided in, until
-        // its program ended: a retire waits for it.
-        let running = Executing::start(self);
+        // its program ended: a retire waits for it, and one already decided
+        // refuses it (`Executing::start`).
+        let running = Executing::start(self)?;
         let spawned = self.answer_apart(number, "exec", move |connection| {
             let gone = || connection.incoming().is_closed();
             let outcome = crate::exec::run(&exec, gone);
@@ -1994,10 +2079,10 @@ impl Server {
                 Err(error) => wire::exec_error(&answer_id, &error),
             }
         });
-        match spawned {
+        Ok(match spawned {
             Ok(()) => None,
             Err(error) => Some(wire::exec_error(&id, &format!("could not run it: {error}"))),
-        }
+        })
     }
 
     /// Make client `number`'s answer with `work` on a thread named `name`,
@@ -2047,7 +2132,7 @@ impl Server {
         let mut state = self.state.lock().unwrap();
         // The retire already decided: a command sent now would be cut.
         if state.stopping {
-            return Err("the server is stopping".into());
+            return Err(STOPPING.into());
         }
         let attachment = state
             .client(number)
@@ -2955,6 +3040,58 @@ mod tests {
         }
         // `~user` is not expanded.
         assert!(folder("~root-nobody-here").is_err());
+    }
+
+    /// The retire already decided: nothing that runs a program here starts,
+    /// and each of them says why, as the paths that reach an agent do.
+    /// Decided at the state level: a client's own input is what stirs the
+    /// window (`State::stirred`), so no message can carry a wait on its own
+    /// past it, and the decision is taken while its loop goes on serving.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_starts_after_the_retire_is_decided() {
+        let server = test_server(
+            "decided",
+            Some(crate::terminal::Terminals::start().unwrap()),
+        );
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        server.state.lock().unwrap().stopping = true;
+        let (client, _hello, _task) = join(&server, Via::Local);
+        let dir = &server.paths.dir;
+        let stopped =
+            |id: &str| json!({"type":"error", "id":id, "message":"the server is stopping"});
+        for (message, id) in [
+            (
+                json!({"type":"terminal_open","id":"t","cwd":dir,"rows":24,"cols":80}),
+                "t",
+            ),
+            (
+                json!({"type":"exec","id":"e","cwd":dir,"argv":["sh","-c","touch ran"]}),
+                "e",
+            ),
+            (json!({"type":"login_open","id":"l"}), "l"),
+        ] {
+            client.send(&message).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                stopped(id),
+                "{message}"
+            );
+        }
+        // Nothing started: no shell, no program, no helper.
+        client
+            .send(&json!({"type":"terminal_list", "id":"tl"}))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            json!({"type":"terminals", "id":"tl", "terminals":[]})
+        );
+        assert!(!server.paths.dir.join("ran").exists());
+        client.send(&wire::login_close("l")).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            json!({"type":"error", "id":"l", "message":"there is no such sign-in helper"})
+        );
     }
 
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.

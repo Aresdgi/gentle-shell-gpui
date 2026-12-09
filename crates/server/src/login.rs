@@ -166,6 +166,13 @@ impl Logins {
         Ok(())
     }
 
+    /// Whether a helper runs: a program of this machine, so the server
+    /// isn't idle (`host.rs`'s retire). A look at the list, never a wait:
+    /// helpers end outside it (`remove`).
+    pub fn any_open(&self) -> bool {
+        !self.open.lock().unwrap().is_empty()
+    }
+
     /// Stop every helper of client `client`: its connection closed.
     pub fn detach(&self, client: u64) {
         drop(self.remove(|o| o.client == client));
