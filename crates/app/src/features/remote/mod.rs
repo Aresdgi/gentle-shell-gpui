@@ -60,7 +60,7 @@ pub(crate) use machines::{
     terminal_target,
 };
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{reconnect, reconnect_pending, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
 pub use runner::Runner;
@@ -452,6 +452,19 @@ impl Remote {
     /// The machines this computer reaches, in the order they were added.
     pub fn machines(&self) -> &[Machine] {
         &self.machines.list
+    }
+
+    /// Whether an update of this machine's server is pending: the one
+    /// running is older than the app and only goes once it is idle, so its
+    /// sessions come back in the server the app ships. Configuration › App
+    /// says so, and a server that isn't older clears it.
+    #[allow(dead_code)] // No screen reads it yet: Configuration › App shows it next.
+    pub fn server_update_pending(&self) -> bool {
+        self.machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())
+            .is_some_and(|machine| machine.update_pending)
     }
 
     /// Why the machine list could not be read or saved.

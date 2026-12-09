@@ -126,7 +126,8 @@ async fn connect(
     if let Some((connection, hello)) = queued {
         return eligible(connection, &hello, unoffered);
     }
-    let (connection, hello) = on_own_thread(move || reach(&target, identity.as_ref())).await?;
+    // Its `hello` is all this needs: an older server's pending update is `reach`'s.
+    let (connection, hello, _) = on_own_thread(move || reach(&target, identity.as_ref())).await?;
     eligible(connection, &hello, unoffered)
 }
 

@@ -173,7 +173,8 @@ impl RelayTerminal {
 /// connection must also advertise the capability before receiving *any*
 /// terminal request.
 async fn connect((target, identity): Target, unavailable: String) -> Result<Connection> {
-    let (connection, hello) = on_own_thread(move || reach(&target, identity.as_ref())).await?;
+    // Its `hello` is all this needs: an older server's pending update is `reach`'s.
+    let (connection, hello, _) = on_own_thread(move || reach(&target, identity.as_ref())).await?;
     eligible(connection, &hello, &unavailable)
 }
 

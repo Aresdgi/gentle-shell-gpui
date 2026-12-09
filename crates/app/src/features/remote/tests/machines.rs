@@ -529,31 +529,69 @@ fn the_last_add_replaces_the_outcome_before_it(cx: &mut TestAppContext) {
     assert_eq!(outcome(cx), (Some(ENTER.to_string()), None));
 }
 
+/// A server's connection whose other end records what the app sends.
+#[cfg(unix)]
+fn recorded() -> (Connection, std::sync::mpsc::Receiver<serde_json::Value>) {
+    use std::io::BufRead as _;
+
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let connection = Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into()).unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(theirs).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(message) = serde_json::from_str(&line) {
+                let _ = sent.send(message);
+            }
+        }
+    });
+    (connection, received)
+}
+
+/// Whether an update of this machine's server is pending, as
+/// Configuration › App reads it.
+#[cfg(unix)]
+fn pending(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| get(cx).unwrap().server_update_pending())
+}
+
+/// This machine's server, older than the app, is reported as an update
+/// pending (Configuration › App says so), and a server that isn't older
+/// clears it.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn an_older_servers_update_is_pending_until_a_server_that_isnt_older_answers(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("machines-pending");
+    start(&scratch, cx);
+    cx.update(|cx| super::super::set_this_machine(MachineState::Connecting, cx));
+    assert!(!pending(cx), "nothing reached yet");
+    let this_machine = Saved::this_machine();
+    // Older, and it retires itself when idle: it still runs this machine's
+    // agents, so the update is pending.
+    let older = json!({"type": "hello", "version": 1, "server": "0.1.29", "stopWhenIdle": true});
+    let (connection, _heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect_pending(&this_machine.fingerprint, connection, &older, cx)
+    });
+    assert!(pending(cx));
+
+    // The server the app ships, once the older one has gone.
+    let newer = json!({"type": "hello", "version": 1, "server": "0.1.30"});
+    let (connection, _heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect(&this_machine.fingerprint, Some(connection), &newer, cx)
+    });
+    assert!(!pending(cx));
+}
+
 /// Make host: the machine list kept by one machine, read and changed
 /// through it. Its servers are played by the test over socket pairs.
 #[cfg(unix)]
 mod host_role {
     use super::super::super::make_host;
     use super::*;
-
-    /// A server's connection whose other end records what the app sends.
-    fn recorded() -> (Connection, std::sync::mpsc::Receiver<serde_json::Value>) {
-        use std::io::BufRead as _;
-
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let connection =
-            Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into()).unwrap();
-        let (sent, received) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(theirs).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(message) = serde_json::from_str(&line) {
-                    let _ = sent.send(message);
-                }
-            }
-        });
-        (connection, received)
-    }
 
     /// The next message of `kind` the app sent; `None` when none comes soon.
     fn sent(
