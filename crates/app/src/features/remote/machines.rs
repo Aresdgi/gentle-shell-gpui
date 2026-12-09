@@ -665,7 +665,8 @@ async fn serve(
 /// the tabs following them attach again. The execs its runner sends over
 /// it, whose answers whoever reads it gives them ([`serve`]). `update_pending`
 /// says its server is older and that the app stops none of them: this one's
-/// owner updates it, and a server that isn't older clears it once it answers.
+/// owner updates it, and a server that isn't older clears it, and the restart
+/// Configuration › App was asking about, once it answers.
 fn attached(
     fingerprint: &str,
     connection: Arc<Connection>,
@@ -687,6 +688,12 @@ fn attached(
         if machines.host.as_deref() == Some(fingerprint) {
             let _ = connection.send(&wire::machines());
         }
+    }
+    // A server that isn't older answers: its update is not pending any more,
+    // so the restart Configuration › App was asking about goes with it.
+    if fingerprint == remote_machines::THIS_MACHINE && !update_pending && cx.has_global::<Remote>()
+    {
+        cx.global_mut::<Remote>().restart_asking = false;
     }
     let Some(machine) = self::machine(fingerprint, cx) else {
         return execs;

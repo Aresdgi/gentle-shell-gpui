@@ -12,7 +12,10 @@ use gpui_kit::TestAppContext;
 use pi_rpc::remote::{CODE_LIFETIME, Connection, Host, Identity, Listener, PairingLink};
 use serde_json::json;
 
-use super::super::{MachineState, Remote, add_machine, get, remove_machine, rename_machine};
+use super::super::{
+    MachineState, Remote, add_machine, ask_restart_server, cancel_restart_server, get,
+    remove_machine, rename_machine, restart_server,
+};
 use super::{Scratch, free_port};
 
 /// Another machine hosting, with its own identity and devices.
@@ -548,11 +551,28 @@ fn recorded() -> (Connection, std::sync::mpsc::Receiver<serde_json::Value>) {
     (connection, received)
 }
 
+/// The messages `heard` holds until none comes for a moment, in order.
+#[cfg(unix)]
+fn hearing(heard: &std::sync::mpsc::Receiver<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut messages = Vec::new();
+    while let Ok(message) = heard.recv_timeout(Duration::from_millis(500)) {
+        messages.push(message);
+    }
+    messages
+}
+
 /// Whether an update of this machine's server is pending, as
 /// Configuration › App reads it.
 #[cfg(unix)]
 fn pending(cx: &mut TestAppContext) -> bool {
     cx.update(|cx| get(cx).unwrap().server_update_pending())
+}
+
+/// Whether Configuration › App is asking to confirm restarting this
+/// machine's server.
+#[cfg(unix)]
+fn asking(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| get(cx).unwrap().restart_server_asking())
 }
 
 /// This machine's server, older than the app, is reported as an update
@@ -584,6 +604,135 @@ fn an_older_servers_update_is_pending_until_a_server_that_isnt_older_answers(
         super::super::reconnect(&this_machine.fingerprint, Some(connection), &newer, cx)
     });
     assert!(!pending(cx));
+}
+
+/// Configuration › App offers the restart only while this machine's server
+/// update is pending, and a server that isn't older takes the status and
+/// the question away with it.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn the_server_restart_appears_only_while_the_update_is_pending(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-restart-offer");
+    start(&scratch, cx);
+    cx.update(|cx| super::super::set_this_machine(MachineState::Connecting, cx));
+    assert!(!pending(cx), "nothing reached yet");
+    cx.update(ask_restart_server);
+    assert!(
+        !asking(cx),
+        "no update is pending, so there is nothing to restart"
+    );
+
+    let this_machine = Saved::this_machine();
+    let older = json!({"type": "hello", "version": 1, "server": "0.1.29"});
+    let (connection, _heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect_pending(&this_machine.fingerprint, connection, &older, cx)
+    });
+    assert!(pending(cx), "the older server is noted");
+    assert!(!asking(cx), "the status shows before any question");
+    cx.update(ask_restart_server);
+    assert!(asking(cx), "the action asks for its confirmation");
+
+    // The server the app ships answers once the older one has gone: no
+    // update is pending any more, so the status and the question go.
+    let newer = json!({"type": "hello", "version": 1, "server": "0.1.30"});
+    let (connection, _heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect(&this_machine.fingerprint, Some(connection), &newer, cx)
+    });
+    assert!(!pending(cx), "a server that isn't older answers");
+    assert!(!asking(cx), "the question goes with the status");
+}
+
+/// Confirming sends exactly one plain `stop_server` to this machine's
+/// server; cancelling sends nothing.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn confirming_restarts_this_machines_server_once_and_cancelling_stops_nothing(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("machines-restart-confirm");
+    start(&scratch, cx);
+    cx.update(|cx| super::super::set_this_machine(MachineState::Connecting, cx));
+    let this_machine = Saved::this_machine();
+    let older = json!({"type": "hello", "version": 1, "server": "0.1.29", "stopWhenIdle": true});
+    let (connection, heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect_pending(&this_machine.fingerprint, connection, &older, cx)
+    });
+    // What reaching its server asked for, before anything about a restart.
+    let opening = hearing(&heard);
+    assert!(
+        opening
+            .iter()
+            .all(|message| message["type"] != "stop_server"),
+        "{opening:?}"
+    );
+
+    cx.update(ask_restart_server);
+    cx.update(cancel_restart_server);
+    assert!(!asking(cx), "the question is answered");
+    let cancelled = hearing(&heard);
+    assert!(
+        cancelled.is_empty(),
+        "cancelling stops nothing: {cancelled:?}"
+    );
+
+    cx.update(|cx| {
+        ask_restart_server(cx);
+        restart_server(cx);
+    });
+    assert!(!asking(cx), "the question is answered");
+    assert_eq!(
+        hearing(&heard),
+        [json!({"type": "stop_server"})],
+        "one plain stop_server, which the server takes at once"
+    );
+
+    // Answering again asks the person again: nothing without the question.
+    cx.update(restart_server);
+    assert!(
+        hearing(&heard).is_empty(),
+        "no second stop_server without the confirmation"
+    );
+}
+
+/// The restart is this machine's own: another machine's server never
+/// receives a `stop_server` from it.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn another_machines_server_never_receives_the_restart(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-restart-other");
+    start(&scratch, cx);
+    cx.update(|cx| super::super::set_this_machine(MachineState::Connecting, cx));
+    let (other, other_heard) = recorded();
+    let elsewhere = Saved {
+        name: "studio".into(),
+        host: "127.0.0.1".into(),
+        port: free_port(),
+        fingerprint: "SHA256:studio".into(),
+    };
+    let hello = json!({"type": "hello", "version": 1, "server": "0.1.30"});
+    cx.update(|cx| super::super::serve_machine(elsewhere, other, &hello, Vec::new(), cx));
+
+    let this_machine = Saved::this_machine();
+    let older = json!({"type": "hello", "version": 1, "server": "0.1.29"});
+    let (mine, mine_heard) = recorded();
+    cx.update(|cx| super::super::reconnect_pending(&this_machine.fingerprint, mine, &older, cx));
+    hearing(&mine_heard);
+    cx.update(|cx| {
+        ask_restart_server(cx);
+        restart_server(cx);
+    });
+    assert_eq!(
+        hearing(&mine_heard),
+        [json!({"type": "stop_server"})],
+        "this machine's server is the one restarted"
+    );
+    assert!(
+        hearing(&other_heard).is_empty(),
+        "another machine's server is never stopped from here"
+    );
 }
 
 /// Make host: the machine list kept by one machine, read and changed

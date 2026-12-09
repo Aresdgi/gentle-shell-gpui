@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use super::layout::{Tone, actions, note, row, section};
 use crate::{
-    features::app_update,
+    features::{app_update, remote},
     shared::{language, ui},
 };
 
@@ -29,6 +29,60 @@ pub(super) fn version(cx: &App) -> String {
     } else {
         app_update::CURRENT.to_string()
     }
+}
+
+/// This machine's own `gentle-shell-server`, while it runs a version older
+/// than the app: the app never stops it, so it updates when it can retire
+/// without interrupting anything, or now if the person restarts it, asked
+/// first what that interrupts.
+fn server_update(cx: &App) -> Option<Div> {
+    if !remote::get(cx).is_some_and(|state| state.server_update_pending()) {
+        return None;
+    }
+    let asking = remote::get(cx).is_some_and(|state| state.restart_server_asking());
+    let answers = if asking {
+        actions()
+            .child(
+                ActionButton::new("server-restart-cancel")
+                    .secondary()
+                    .small()
+                    .label(language::text(cx, "settings.updates.server.cancel"))
+                    .on_click(|_, _, cx| remote::cancel_restart_server(cx)),
+            )
+            .child(
+                ActionButton::new("server-restart-confirm")
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::RotateCw))
+                    .label(language::text(cx, "settings.updates.server.restart"))
+                    .on_click(|_, _, cx| remote::restart_server(cx)),
+            )
+    } else {
+        actions().child(
+            ActionButton::new("server-restart-now")
+                .secondary()
+                .small()
+                .icon(Icon::new(IconName::RotateCw))
+                .label(language::text(cx, "settings.updates.server.restart_now"))
+                .on_click(|_, _, cx| remote::ask_restart_server(cx)),
+        )
+    };
+    Some(
+        v_flex()
+            .pt_2()
+            .gap_2()
+            .child(note(
+                Tone::Warning,
+                language::text(cx, "settings.updates.server.pending"),
+            ))
+            .when(asking, |d| {
+                d.child(note(
+                    Tone::Warning,
+                    language::text(cx, "settings.updates.server.interrupts"),
+                ))
+            })
+            .child(answers),
+    )
 }
 
 /// This app's own version and its updates from GitHub releases.
@@ -289,6 +343,7 @@ pub(super) fn app_section(cx: &App) -> Div {
         version(cx),
     ))
     .child(state)
+    .children(server_update(cx))
     .child(
         actions().mt_2().child(
             ActionButton::new("app-update-check")
