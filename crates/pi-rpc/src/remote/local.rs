@@ -81,10 +81,14 @@ pub(super) fn connect_with(
         // the server again, asking it nothing, for one the app owns alone.
         drop(connection);
         let (connection, hello) = attempt(program, env)?;
+        // The old server may have exited while the answer was awaited, and
+        // this one be the version the app ships: whether an update is still
+        // pending is the fresh `hello`'s to say.
+        let update_pending = older(hello["server"].as_str().unwrap_or_default(), version);
         return Ok(Reached {
             connection,
             hello,
-            update_pending: true,
+            update_pending,
         });
     }
     Ok(Reached {

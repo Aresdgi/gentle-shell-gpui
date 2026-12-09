@@ -31,6 +31,21 @@ pub(super) fn version(cx: &App) -> String {
     }
 }
 
+/// The note Configuration › App shows while this machine's server update is
+/// pending: whether that server updates by itself once nothing runs, or
+/// keeps the previous version until it is restarted (or, as a service, until
+/// the system starts the updated one).
+fn server_note(cx: &App, retires_by_itself: bool) -> String {
+    language::text(
+        cx,
+        if retires_by_itself {
+            "settings.updates.server.pending_by_itself"
+        } else {
+            "settings.updates.server.pending_only_on_restart"
+        },
+    )
+}
+
 /// This machine's own `gentle-shell-server`, while it runs a version older
 /// than the app: the app never stops it, so it updates when it can retire
 /// without interrupting anything, or now if the person restarts it, asked
@@ -40,6 +55,7 @@ fn server_update(cx: &App) -> Option<Div> {
         return None;
     }
     let asking = remote::get(cx).is_some_and(|state| state.restart_server_asking());
+    let retires_by_itself = remote::get(cx).is_some_and(|state| state.server_retires_when_idle());
     let answers = if asking {
         actions()
             .child(
@@ -71,10 +87,7 @@ fn server_update(cx: &App) -> Option<Div> {
         v_flex()
             .pt_2()
             .gap_2()
-            .child(note(
-                Tone::Warning,
-                language::text(cx, "settings.updates.server.pending"),
-            ))
+            .child(note(Tone::Warning, server_note(cx, retires_by_itself)))
             .when(asking, |d| {
                 d.child(note(
                     Tone::Warning,
@@ -356,4 +369,59 @@ pub(super) fn app_section(cx: &App) -> Div {
                 .on_click(|_, _, cx| app_update::check(true, cx)),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_note;
+    use crate::shared::language;
+    use gpui_kit::TestAppContext;
+
+    /// An older server that retires itself when idle updates by itself, and
+    /// the note says so, in both languages.
+    #[gpui_kit::test]
+    fn the_note_says_a_server_that_retires_itself_updates_by_itself(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let note = server_note(cx, true);
+            assert!(
+                note.contains("updates by itself once nothing is running"),
+                "{note}"
+            );
+            assert!(!note.contains("can't update itself"), "{note}");
+            language::use_for_test("es", cx);
+            let note = server_note(cx, true);
+            assert!(
+                note.contains("Se actualiza solo cuando no hay nada en marcha"),
+                "{note}"
+            );
+            assert!(!note.contains("no puede actualizarse solo"), "{note}");
+        });
+    }
+
+    /// One from before that capability never updates by itself: the note says
+    /// it keeps running until it is restarted, and that as a service the
+    /// system starts the updated server at the next login or boot, in both
+    /// languages.
+    #[gpui_kit::test]
+    fn the_note_says_a_server_from_before_that_only_goes_when_restarted(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let note = server_note(cx, false);
+            assert!(note.contains("can't update itself"), "{note}");
+            assert!(
+                note.contains("If it runs as a service, the system starts the updated server"),
+                "{note}"
+            );
+            assert!(!note.contains("It updates by itself"), "{note}");
+            language::use_for_test("es", cx);
+            let note = server_note(cx, false);
+            assert!(note.contains("no puede actualizarse solo"), "{note}");
+            assert!(
+                note.contains(
+                    "Si funciona como servicio, el sistema arrancará el servidor actualizado"
+                ),
+                "{note}"
+            );
+            assert!(!note.contains("Se actualiza solo"), "{note}");
+        });
+    }
 }

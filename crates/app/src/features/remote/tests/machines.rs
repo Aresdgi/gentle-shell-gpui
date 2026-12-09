@@ -575,6 +575,13 @@ fn asking(cx: &mut TestAppContext) -> bool {
     cx.update(|cx| get(cx).unwrap().restart_server_asking())
 }
 
+/// Whether the older server running here updates by itself once nothing
+/// runs, as Configuration › App says.
+#[cfg(unix)]
+fn retires_by_itself(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| get(cx).unwrap().server_retires_when_idle())
+}
+
 /// This machine's server, older than the app, is reported as an update
 /// pending (Configuration › App says so), and a server that isn't older
 /// clears it.
@@ -732,6 +739,44 @@ fn another_machines_server_never_receives_the_restart(cx: &mut TestAppContext) {
     assert!(
         hearing(&other_heard).is_empty(),
         "another machine's server is never stopped from here"
+    );
+}
+
+/// Which kind of older server runs here reaches the screen: one that
+/// retires itself when idle, or one from before that only goes when it is
+/// restarted.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn an_older_servers_retiring_capability_reaches_the_screen(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-retires-idle");
+    start(&scratch, cx);
+    cx.update(|cx| super::super::set_this_machine(MachineState::Connecting, cx));
+    let this_machine = Saved::this_machine();
+
+    // One that says it retires itself when idle: its update goes by itself
+    // once nothing runs.
+    let retires = json!({"type": "hello", "version": 1, "server": "0.1.29", "stopWhenIdle": true});
+    let (connection, _heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect_pending(&this_machine.fingerprint, connection, &retires, cx)
+    });
+    assert!(pending(cx));
+    assert!(
+        retires_by_itself(cx),
+        "it updates by itself once nothing runs"
+    );
+
+    // One from before that capability: it keeps running the previous
+    // version until it is restarted.
+    let never = json!({"type": "hello", "version": 1, "server": "0.1.29"});
+    let (connection, _heard) = recorded();
+    cx.update(|cx| {
+        super::super::reconnect_pending(&this_machine.fingerprint, connection, &never, cx)
+    });
+    assert!(pending(cx));
+    assert!(
+        !retires_by_itself(cx),
+        "one from before that never retires itself"
     );
 }
 

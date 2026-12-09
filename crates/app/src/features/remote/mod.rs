@@ -478,6 +478,18 @@ impl Remote {
         self.restart_asking && self.server_update_pending()
     }
 
+    /// Whether this machine's older server updates by itself once nothing
+    /// runs (its `hello` said it retires itself when idle), or keeps running
+    /// the previous version until it is restarted (`stopWhenIdle` in its
+    /// `hello` is what tells them apart).
+    pub fn server_retires_when_idle(&self) -> bool {
+        self.machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())
+            .is_some_and(|machine| machine.retires_when_idle)
+    }
+
     /// Why the machine list could not be read or saved.
     pub fn machines_error(&self) -> Option<&str> {
         self.machines.error.as_deref()

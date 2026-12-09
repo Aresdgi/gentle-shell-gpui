@@ -111,6 +111,10 @@ pub struct Machine {
     /// so (`Remote::server_update_pending`), until a server that isn't older
     /// answers.
     pub update_pending: bool,
+    /// Its server said in its `hello` that it retires itself when idle, so an
+    /// older one updates by itself once nothing runs; one that didn't keeps
+    /// the previous version until it is restarted.
+    pub retires_when_idle: bool,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
     exec: bool,
@@ -395,6 +399,7 @@ impl Machine {
             terminal_refresh: 0,
             os: None,
             update_pending: false,
+            retires_when_idle: false,
             exec: false,
             engram: false,
             files: false,
@@ -701,6 +706,7 @@ fn attached(
     let close_undo = plain::closes_with_undo(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.update_pending = update_pending;
+    machine.retires_when_idle = plain::stops_when_idle(hello);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
@@ -1347,6 +1353,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         os: None,
         update_pending: false,
+        retires_when_idle: false,
         exec: false,
         engram: false,
         files: false,
@@ -1581,6 +1588,7 @@ pub(crate) fn serve_machine(
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
     machine.list(sessions);
+    machine.retires_when_idle = plain::stops_when_idle(hello);
     cx.global_mut::<Remote>().machines.list.push(machine);
 }
 

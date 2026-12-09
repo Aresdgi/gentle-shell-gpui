@@ -2164,6 +2164,35 @@ done
         }
     }
 
+    /// The old server exits while the app waits for `retiring`: the app
+    /// reaches the server this one ships, and no update is left pending.
+    #[test]
+    fn current_server_reached_after_missing_retiring_clears_pending() {
+        let temp = scratch("local-replacement");
+        let count = temp.join("starts");
+        let log = temp.join("stops");
+        let current = format!(r#"{{"type":"hello","version":1,"server":"{OURS}"}}"#);
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_COUNT", count.to_str().unwrap()),
+                ("FAKE_HELLO_AGAIN", &current),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+            ],
+        );
+        let reached = connect(&program, &env, Duration::from_millis(300)).unwrap();
+        assert_eq!(reached.hello["server"], OURS);
+        assert_eq!(
+            stops_within(&log, 1, Duration::from_secs(5)),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+        assert!(
+            !reached.update_pending,
+            "the server it reached is the one this app ships"
+        );
+    }
+
     #[test]
     fn an_older_server_without_the_capability_is_never_stopped() {
         let temp = scratch("local-no-stop");
