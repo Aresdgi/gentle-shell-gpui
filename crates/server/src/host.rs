@@ -505,12 +505,13 @@ enum Retire {
     Wait(Duration),
 }
 
-/// A program being started here for a client (`State::starting`, the
+/// A program being started here for a client (`State::starting`: the
 /// terminal sessions in `crate::terminal`, the sign-in helpers in
-/// `crate::login`): counted under the lock the retire is decided in, before
-/// it starts, and dropped once it is where the retire sees it run, so
-/// nothing is admitted and then cut. That lock is what refuses it, too, once
-/// the retire is decided.
+/// `crate::login`, a session's agent in `Server::start` and
+/// `Server::restart`): counted under the lock the retire is decided in,
+/// before it starts or its agent is resolved, and dropped once it is where
+/// the retire sees it run, so nothing is admitted and then cut. That lock is
+/// what refuses it, too, once the retire is decided.
 struct Starting(Arc<Server>);
 
 impl Starting {
@@ -581,7 +582,8 @@ struct State {
     helper_open: bool,
     /// Programs admitted here and not yet where the retire sees them run
     /// (`Starting`): a terminal being opened, a sign-in helper being
-    /// started. Each runs on, or ends, before this drops.
+    /// started, an agent being started. Each runs on, or ends, before this
+    /// drops.
     starting: usize,
     /// `exec`s running (`Server::exec`): each runs a program of this
     /// machine's owner until it ends, so the server isn't idle.
@@ -1819,6 +1821,12 @@ impl Server {
             }
             DeviceMessage::Close { session, undo } => {
                 let mut state = self.state.lock().unwrap();
+                // Its session, before anything changes: a close of one that
+                // isn't there answers that, and leaves the quiet window
+                // alone.
+                if state.session(&session).is_none() {
+                    return Err(NO_SESSION.into());
+                }
                 // Another client still follows it: a close it could undo
                 // only lets go of this client, as a detach.
                 let followed = state.clients.iter().any(|client| {
@@ -2281,6 +2289,11 @@ impl Server {
     /// Start a session's agent as `start` says, then list and save it and
     /// follow its agent.
     fn start(self: &Arc<Self>, start: Start) -> Result<(), String> {
+        // Admitted under the lock the retire is decided in, before its agent
+        // is resolved: once the retire is decided this starts nothing, and
+        // one admitted before it holds the retire until its agent is a
+        // session like any other (`Starting`).
+        let _admitted = Starting::start(self)?;
         let (process, incoming) =
             Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?;
         // Tapped before anyone can choose it: no answer to a command relayed
@@ -2291,7 +2304,7 @@ impl Server {
             let mut state = self.state.lock().unwrap();
             if state.stopping {
                 process.shutdown(STOP_GRACE);
-                return Err("the server is stopping".into());
+                return Err(STOPPING.into());
             }
             // Started: its silence from before doesn't count.
             state.stirred();
@@ -2353,11 +2366,20 @@ impl Server {
         launch: Option<Launch>,
         resume: Option<String>,
     ) -> Result<(), String> {
+        // Admitted under the lock the retire is decided in, before its old
+        // agent is stopped and a new one resolved: once the retire is
+        // decided this starts nothing (`Starting`).
+        let _admitted = Starting::start(self)?;
         let cwd = folder(cwd)?;
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
         let (old, launch, attached) = {
             let mut state = self.state.lock().unwrap();
+            // Its session, before anything changes: a restart of one that
+            // isn't there answers that, and leaves the quiet window alone.
+            if state.session(id).is_none() {
+                return Err(NO_SESSION.into());
+            }
             // Restarted: its silence, and the one from before it, are over.
             state.stirred();
             let session = state.session(id).ok_or(NO_SESSION)?;
@@ -2940,6 +2962,7 @@ mod tests {
     #[test]
     fn a_dropped_tap_keeps_the_session_busy_until_its_agent_exits() {
         let dir = std::env::temp_dir().join(format!("gs-watch-{}", std::process::id()));
+        let _folders = TestFolders(vec![dir.clone(), server_folder("watch")]);
         std::fs::create_dir_all(&dir).unwrap();
         let server = test_server("watch", None);
         let (process, _incoming) = test_session(&server, "s1", &dir);
@@ -2971,7 +2994,6 @@ mod tests {
         ));
 
         process.shutdown(Duration::from_secs(1));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3050,6 +3072,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nothing_starts_after_the_retire_is_decided() {
+        let _folders = TestFolders(vec![server_folder("decided")]);
         let server = test_server(
             "decided",
             Some(crate::terminal::Terminals::start().unwrap()),
@@ -3094,11 +3117,31 @@ mod tests {
         );
     }
 
+    /// Where a test's server for `name` keeps its state: `gss-<name>-<pid>`,
+    /// under the temp directory.
+    #[cfg(unix)]
+    fn server_folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id()))
+    }
+
+    /// The folders a test made under the temp directory, removed when it
+    /// ends, assertions included: a test deletes its folder (docs/development.md).
+    #[cfg(unix)]
+    struct TestFolders(Vec<PathBuf>);
+
+    #[cfg(unix)]
+    impl Drop for TestFolders {
+        fn drop(&mut self) {
+            for folder in &self.0 {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+        }
+    }
+
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.
     #[cfg(unix)]
     fn test_server(name: &str, terminals: Option<crate::terminal::Terminals>) -> Arc<Server> {
-        let paths =
-            Paths::in_dir(&std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id())));
+        let paths = Paths::in_dir(&server_folder(name));
         Arc::new(Server {
             state: Mutex::default(),
             quiet: QUIET,

@@ -2381,6 +2381,139 @@ fn closing_a_session_starts_a_fresh_retirement_window() {
     );
 }
 
+/// A close of a session this server doesn't have answers its error and
+/// leaves the quiet window where it was: a stale close can't push the
+/// retire a window away.
+#[test]
+fn a_close_of_a_session_that_is_not_there_leaves_the_window_alone() {
+    let scratch = Scratch::new("qstale");
+    let (client, session) = attached(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "a",
+            json!({"type": "ask", "tag": "q"}),
+        ))
+        .unwrap();
+    assert_eq!(answered(&client, "a")["id"], "a");
+    // The open question holds the retire, so nothing is decided yet.
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // The answer is the last thing that reaches the agent: the window
+    // starts there, and ends a full one after it.
+    let since = std::time::Instant::now();
+    let answer = relay::answer_to(&session, "q", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    // Long after that answer, well before the window ends, a close for a
+    // session that is not there.
+    std::thread::sleep(Duration::from_millis(1500));
+    client.send(&relay::close("no-such-session")).unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type": "error", "session": "no-such-session", "message": "there is no such session"})
+    );
+    let seen = until_closed(&client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than one window: {seen:?}"
+    );
+    assert!(
+        elapsed < QUIET + Duration::from_secs(1),
+        "EOF after {elapsed:?}: the close of a session that isn't there started the window over: {seen:?}"
+    );
+}
+
+/// The stand-in, shaped so that a test catches the server once the retire is
+/// decided but before it exits: `get_state` touches `stopping` and holds its
+/// answer for two seconds, and `started` counts the agents that really began
+/// in its folder.
+fn a_stand_in_that_holds_its_own_stop(scratch: &Scratch) {
+    let fixture = STAND_IN
+        .replace(
+            "touch conversation.jsonl",
+            "echo started >> started; touch conversation.jsonl",
+        )
+        .replace(
+            "while IFS= read -r line; do",
+            "while IFS= read -r line; do
+  case \"$line\" in *get_state*)
+    if [ -f pause ]; then touch stopping; sleep 2; fi ;;
+  esac",
+        );
+    std::fs::write(scratch.project().join("gentle-shell"), fixture).unwrap();
+}
+
+/// Once the retire is decided, `open` answers instead of resolving the
+/// launcher: the agent is not even there any more, so nothing it could run
+/// starts.
+#[test]
+fn a_decided_retire_refuses_open_before_resolving_the_launcher() {
+    let scratch = Scratch::new("qadmit");
+    a_stand_in_that_holds_its_own_stop(&scratch);
+    let agent = scratch.project().join("gentle-shell");
+    let (client, _) = attached(&scratch);
+    let retiring = scratch.client();
+    let project = scratch.project().join("project");
+    // Long enough that the silence since the attach has passed: the retire
+    // is decided at once, and the server asks its agent for its
+    // conversation file on the way out, which holds it in `stopping`.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    std::fs::write(project.join("pause"), "").unwrap();
+    retiring
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    appears(&project.join("stopping"));
+    std::fs::rename(&agent, agent.with_extension("off")).unwrap();
+    client
+        .send(&relay::open("late", project.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type": "error", "id": "late", "message": "the server is stopping"})
+    );
+}
+
+/// The same for `restart`: after the decision it answers and starts no
+/// agent, instead of stopping the one it has and bringing up another that
+/// the stop would cut.
+#[test]
+fn a_decided_retire_refuses_restart_without_starting_an_agent() {
+    let scratch = Scratch::new("qreadmit");
+    a_stand_in_that_holds_its_own_stop(&scratch);
+    let (client, session) = attached(&scratch);
+    let retiring = scratch.client();
+    let project = scratch.project().join("project");
+    // The one agent this session has started so far.
+    let started = project.join("started");
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap().lines().count(),
+        1
+    );
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    std::fs::write(project.join("pause"), "").unwrap();
+    retiring
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    appears(&project.join("stopping"));
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type": "error", "session": session, "message": "the server is stopping"})
+    );
+    let after = std::fs::read_to_string(&started).unwrap();
+    assert_eq!(after.lines().count(), 1, "a new agent started: {after}");
+}
+
 /// An open terminal session holds the retire: its shell runs on the
 /// server, so nothing is idle. Closing it starts a fresh window, and only
 /// after that one does the server stop.
