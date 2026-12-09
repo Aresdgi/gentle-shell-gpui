@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::{ffi::OsStrExt as _, process::CommandExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +35,10 @@ const MAX_DRAIN: usize = 4 * RECENT;
 pub struct Terminals {
     // None once shutdown starts, so already admitted clients can't spawn more.
     sessions: Arc<Mutex<Option<Vec<Terminal>>>>,
+    /// How many are open, for the retire (`host.rs`): it decides under the
+    /// server's own lock, where taking this registry's would wait for a
+    /// close to finish reaping. A shell runs while one is open.
+    open: Arc<AtomicUsize>,
     pump: thread::Thread,
 }
 
@@ -41,6 +46,8 @@ impl Terminals {
     pub fn start() -> io::Result<Self> {
         let sessions = Arc::new(Mutex::new(Some(Vec::<Terminal>::new())));
         let shared = sessions.clone();
+        let open = Arc::new(AtomicUsize::new(0));
+        let counted = open.clone();
         let pump = thread::Builder::new()
             .name("terminal-pump".into())
             .spawn(move || {
@@ -51,6 +58,7 @@ impl Terminals {
                             return;
                         };
                         sessions.retain_mut(Terminal::pump);
+                        counted.store(sessions.len(), Ordering::SeqCst);
                         !sessions.is_empty()
                     };
                     if active {
@@ -62,8 +70,21 @@ impl Terminals {
             })?;
         Ok(Self {
             sessions,
+            open,
             pump: pump.thread().clone(),
         })
+    }
+
+    /// Whether a terminal session is open: its shell runs, so the server
+    /// isn't idle. Read without the registry's lock, which a close holds
+    /// while it reaps a shell.
+    pub fn any_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst) > 0
+    }
+
+    /// Note how many are open ([`Self::any_open`]) after a change.
+    fn recount(&self, sessions: &[Terminal]) {
+        self.open.store(sessions.len(), Ordering::SeqCst);
     }
 
     pub fn act(
@@ -103,6 +124,7 @@ impl Terminals {
                     return Err(error);
                 }
                 sessions.push(terminal);
+                self.recount(sessions);
                 self.pump.unpark();
                 Ok(None)
             }
@@ -135,6 +157,7 @@ impl Terminals {
                     .position(|t| t.id == terminal)
                     .ok_or(NO_TERMINAL)?;
                 let mut closing = sessions.remove(index);
+                self.recount(sessions);
                 let other = closing.controller.take().filter(|c| c.number != number);
                 // The registry lock keeps shutdown from missing this child
                 // between removal and reaping.
@@ -163,6 +186,7 @@ impl Terminals {
 
     pub fn stop(&self) {
         let sessions = self.sessions.lock().unwrap().take();
+        self.open.store(0, Ordering::SeqCst);
         self.pump.unpark();
         end_all(sessions.into_iter().flatten());
     }

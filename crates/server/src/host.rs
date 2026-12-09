@@ -221,6 +221,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     let server = Arc::new(Server {
         paths: paths.clone(),
         state: Mutex::default(),
+        quiet: quiet_window(),
         counter: AtomicU64::new(0),
         pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
         tailnet: Mutex::new(Tailnet {
@@ -316,6 +317,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["files"] = json!(true);
     // It signs in to providers here for the same clients (plain::runs_login).
     hello["login"] = json!(true);
+    // `stop_server` with `when` `idle` waits for it (plain::stops_when_idle).
+    hello["stopWhenIdle"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
     }
@@ -355,6 +358,8 @@ struct Server {
     /// Where it listens, to wake the accept loop when it stops.
     paths: Paths,
     state: Mutex<State>,
+    /// How long its agents must be quiet for a retire (`quiet_window`).
+    quiet: Duration,
     /// Numbers clients and attachments; sessions have saved ids.
     counter: AtomicU64,
     /// Its pairing host, for devices that pair with a code.
@@ -449,11 +454,113 @@ impl Via {
     }
 }
 
-#[derive(Default)]
+/// When a `stop_server` a client sends takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// At once, as it always did.
+    Now,
+    /// Once no session has anything going and no agent has written for a
+    /// while (`"when":"idle"`): the quiet window below.
+    Idle,
+}
+
+/// When `message`, a `stop_server`, takes effect: at once, unless it asks
+/// for `"when":"idle"`, which a `when` that is there must say exactly.
+fn stop_when(message: &Value) -> Result<When, String> {
+    match message.get("when") {
+        None => Ok(When::Now),
+        Some(when) if when.as_str() == Some("idle") => Ok(When::Idle),
+        Some(_) => Err("when must be \"idle\"".into()),
+    }
+}
+
+/// How long every agent must have written nothing, and no client admitted a
+/// command, for a retire asked for one to take effect: `GENTLE_SHELL_SERVER_QUIET_SECS`
+/// seconds when it is set (below a minute, for tests), 60 s otherwise.
+fn quiet_window() -> Duration {
+    let seconds = std::env::var("GENTLE_SHELL_SERVER_QUIET_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|seconds: &u64| *seconds > 0);
+    seconds.map_or(QUIET, Duration::from_secs)
+}
+
+/// The quiet window a server retires on when nothing shortens it
+/// (`quiet_window`).
+const QUIET: Duration = Duration::from_secs(60);
+
+/// What the retire a client asked for does at this moment.
+enum Retire {
+    /// Nobody asked, or there is nothing left to wait for that an end brings
+    /// on by itself (an agent's last record, an answer, a terminal closing,
+    /// an `exec` ending): no timer.
+    Nothing,
+    /// It stops: the retire takes effect now.
+    Stopped,
+    /// Nothing is left but the quiet window, whose end is this far away:
+    /// looked at again then.
+    Wait(Duration),
+}
+
+/// An `exec` that runs (`State::execs`): made before its thread is, and
+/// dropped once its program ended, which starts a fresh quiet window and
+/// looks at the retire again. Dropped without running at all, when no
+/// thread could take it, it frees the retire just the same.
+struct Executing(Arc<Server>);
+
+impl Executing {
+    fn start(server: &Arc<Server>) -> Self {
+        server.state.lock().unwrap().execs += 1;
+        Self(server.clone())
+    }
+}
+
+impl Drop for Executing {
+    fn drop(&mut self) {
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.execs -= 1;
+            // Its program ended: a window from here.
+            state.stirred();
+        }
+        self.0.apply_retire();
+    }
+}
+
 struct State {
     sessions: Vec<Session>,
     clients: Vec<Client>,
     stopping: bool,
+    /// A client on this machine asked the server to retire once every
+    /// session has nothing left and the quiet window has passed
+    /// (`stop_server` with `"when":"idle"`).
+    retiring: bool,
+    /// The last record an agent wrote, or command a client admitted: the
+    /// quiet window starts over from it.
+    quiet_since: Instant,
+    /// The re-check waiting for the quiet window to end, while one waits.
+    quiet_recheck: Option<mpsc::Sender<()>>,
+    /// A terminal session was open at the last look: one that ended since
+    /// then starts a fresh window, as closing one does (`apply_retire`).
+    terminal_open: bool,
+    /// `exec`s running (`Server::exec`): each runs a program of this
+    /// machine's owner until it ends, so the server isn't idle.
+    execs: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            clients: Vec::new(),
+            stopping: false,
+            retiring: false,
+            quiet_since: Instant::now(),
+            quiet_recheck: None,
+            terminal_open: false,
+            execs: 0,
+        }
+    }
 }
 
 struct Session {
@@ -469,8 +576,20 @@ struct Session {
     launch: Option<Launch>,
     /// The dialogs the agent waits on, oldest first.
     questions: Vec<UiRequest>,
-    /// A run is going: from `agent_start` to `agent_settled`.
+    /// A run is going: from `agent_start` to `agent_settled`, as the list
+    /// reads it.
     running: bool,
+    /// The same, as its agent's own records say: the watcher keeps this one,
+    /// which never lags behind them, and the retire goes by it.
+    agent_running: bool,
+    /// The commands relayed to its agent that haven't answered yet, by the
+    /// agent's id of each: a retire waits for them, whatever they are.
+    unanswered: std::collections::BTreeSet<String>,
+    /// The watcher lost the agent's records (its tap was dropped for being
+    /// full): nothing it says now can be trusted to be complete, so the
+    /// session counts as busy until its agent exits or restarts. A retire
+    /// waits; it never stops on accounting that was lost.
+    lost_accounting: bool,
     /// Subagents and background jobs it started that still run (`agent:` or
     /// `job:` and their id): it works on while they do, its turn over.
     background: std::collections::BTreeSet<String>,
@@ -495,6 +614,18 @@ struct Session {
 }
 
 impl Session {
+    /// Whether it has anything going, or may have: a turn running, a
+    /// command relayed that hasn't answered, a question open, a subagent or
+    /// job it started still running, or records the watcher lost. One whose
+    /// agent stopped on its own has none.
+    fn busy(&self) -> bool {
+        self.agent_running
+            || !self.unanswered.is_empty()
+            || self.lost_accounting
+            || !self.questions.is_empty()
+            || !self.background.is_empty()
+    }
+
     /// What it is doing now: a failure, then a question, then a run or
     /// work it left running in the background.
     fn current(&self) -> Activity {
@@ -678,6 +809,37 @@ impl State {
         if self.refresh(id) {
             self.announce();
         }
+    }
+
+    /// A client entry reached an agent, or started, restarted or resumed one
+    /// (a relayed request, an answer to a question, `open`, `restart`,
+    /// `close`): the quiet window starts over, so a retire never reuses
+    /// silence from before it. Read-only entries (`list`, `attach`,
+    /// `detach`, the machine list, pairing, the switches) don't.
+    fn stirred(&mut self) {
+        self.quiet_since = Instant::now();
+    }
+
+    /// What the retire a client asked for (`stop_server` with `"when":"idle"`)
+    /// does now: it takes effect when nothing is left to cut (no session with
+    /// anything going, no `exec` running (`execs`), no terminal session open
+    /// (`terminals`)) and no agent has written, and no client admitted a
+    /// command, for `quiet`. Read under this lock, the one that admits
+    /// commands and notes their answers, so nothing is admitted and then cut
+    /// by a decision made before it.
+    fn retire_step(&mut self, quiet: Duration, terminals: bool) -> Retire {
+        if !self.retiring || self.stopping {
+            return Retire::Nothing;
+        }
+        if terminals || self.execs > 0 || self.sessions.iter().any(Session::busy) {
+            return Retire::Nothing;
+        }
+        let waited = self.quiet_since.elapsed();
+        if waited >= quiet {
+            self.stopping = true;
+            return Retire::Stopped;
+        }
+        Retire::Wait(quiet - waited)
     }
 
     /// Send every client the session list, after it changed.
@@ -1006,11 +1168,27 @@ impl Server {
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
             if message["type"] == "stop_server" && local {
-                self.state.lock().unwrap().stopping = true;
-                // The accept loop is blocked: one more connection wakes it,
-                // and it stops the server.
-                let _ = local::connect(&self.paths);
-                break;
+                let when = match stop_when(&message) {
+                    Ok(when) => when,
+                    Err(why) => {
+                        self.tell_client(number, &wire::error(&message, &why));
+                        continue;
+                    }
+                };
+                if when == When::Now {
+                    self.state.lock().unwrap().stopping = true;
+                    self.wake_stop();
+                    break;
+                }
+                // Once every session has nothing left and the quiet window
+                // has passed. Served until then; this client hears it is on.
+                self.state.lock().unwrap().retiring = true;
+                self.apply_retire();
+                if self.stopping() {
+                    break;
+                }
+                self.tell_client(number, &wire::retiring());
+                continue;
             }
             if !self.handle(number, &message) {
                 break;
@@ -1027,6 +1205,99 @@ impl Server {
             .unwrap()
             .clients
             .retain(|client| client.number != number);
+    }
+
+    /// Send `message` to client `number`, if it is still connected.
+    fn tell_client(&self, number: u64, message: &Value) {
+        if let Some(client) = self.state.lock().unwrap().client(number) {
+            let _ = client.connection.send(message);
+        }
+    }
+
+    /// Whether a terminal session is open ([`crate::terminal`]): its shell
+    /// runs, so nothing is idle. Read while the retire's own lock is held:
+    /// it is a counter, never the registry's lock, which a close holds
+    /// while it reaps a shell.
+    #[cfg(unix)]
+    fn terminals_open(&self) -> bool {
+        self.terminals
+            .as_ref()
+            .is_some_and(crate::terminal::Terminals::any_open)
+    }
+
+    /// Windows has no terminal sessions.
+    #[cfg(not(unix))]
+    fn terminals_open(&self) -> bool {
+        false
+    }
+
+    /// Wake the accept loop, blocked on the endpoint: one more connection,
+    /// and it stops a server that is stopping.
+    fn wake_stop(&self) {
+        let _ = local::connect(&self.paths);
+    }
+
+    /// Act on the retire a client asked for: stop now, wait for the quiet
+    /// window to end, or nothing left to wait for.
+    fn apply_retire(self: &Arc<Self>) {
+        let (stopped, wait) = {
+            let mut state = self.state.lock().unwrap();
+            let terminals = self.terminals_open();
+            // A terminal that ended since the last look starts the window
+            // over, as closing one does: the retire waits a full one after
+            // the last shell ended, not the silence from before it.
+            if state.terminal_open && !terminals {
+                state.stirred();
+            }
+            state.terminal_open = terminals;
+            match state.retire_step(self.quiet, terminals) {
+                Retire::Stopped => {
+                    state.quiet_recheck = None;
+                    (true, None)
+                }
+                Retire::Wait(after) => (false, Some(after)),
+                Retire::Nothing => {
+                    state.quiet_recheck = None;
+                    (false, None)
+                }
+            }
+        };
+        if stopped {
+            self.wake_stop();
+        } else if let Some(after) = wait {
+            self.retire_later(after);
+        }
+    }
+
+    /// Look at the retire again once the quiet window has passed, unless a
+    /// look is already waiting: a record or a command restarts the window,
+    /// and that look finds the later end then.
+    fn retire_later(self: &Arc<Self>, after: Duration) {
+        let mut state = self.state.lock().unwrap();
+        if state.quiet_recheck.is_some() || state.stopping {
+            return;
+        }
+        let (cancel, cancelled) = mpsc::channel::<()>();
+        let server = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("retire".into())
+            .spawn(move || {
+                if !matches!(
+                    cancelled.recv_timeout(after),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return;
+                }
+                let Some(server) = server.upgrade() else {
+                    return;
+                };
+                server.state.lock().unwrap().quiet_recheck = None;
+                server.apply_retire();
+            });
+        if spawned.is_ok() {
+            state.quiet_recheck = Some(cancel);
+        }
+        drop(state);
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -1354,9 +1625,7 @@ impl Server {
             Ok(Some(reply)) => reply,
             Err(reason) => wire::error(message, &reason),
         };
-        if let Some(client) = self.state.lock().unwrap().client(number) {
-            let _ = client.connection.send(&reply);
-        }
+        self.tell_client(number, &reply);
         true
     }
 
@@ -1420,7 +1689,12 @@ impl Server {
                         .client(number)
                         .map(|client| client.connection.clone())
                         .ok_or("terminal connection is closed")?;
-                    return terminals.act(number, &connection, message);
+                    let reply = terminals.act(number, &connection, message);
+                    // A terminal that opened or ended changes what a retire
+                    // waits for: looking again starts the window over from
+                    // an end, and finds nothing left to wait for otherwise.
+                    self.apply_retire();
+                    return reply;
                 }
                 Err("terminal sessions are unavailable".into())
             }
@@ -1483,6 +1757,11 @@ impl Server {
                 let followed = state.clients.iter().any(|client| {
                     client.number != number && client.attached.iter().any(|a| a.session == session)
                 });
+                // An agent's life changes here, unless this close only lets
+                // go of this client: a fresh window from here.
+                if undo.is_none() || !followed {
+                    state.stirred();
+                }
                 let found = state.session(&session).ok_or(NO_SESSION)?;
                 if found.ended.is_some() {
                     // Its agent is gone already: closing only unlists it.
@@ -1538,7 +1817,11 @@ impl Server {
                 }
                 let found = state.session(&session).ok_or(NO_SESSION)?;
                 answer_question(found, &id, answer)?;
+                // Written to the agent: a fresh window from here.
+                state.stirred();
                 state.touched(&session);
+                drop(state);
+                self.apply_retire();
                 Ok(None)
             }
             DeviceMessage::Tailnet { enabled } => {
@@ -1698,9 +1981,15 @@ impl Server {
     /// client's connection closes (it left, or was revoked).
     fn exec(self: &Arc<Self>, number: u64, id: String, exec: wire::Exec) -> Option<Value> {
         let answer_id = id.clone();
+        // Counted from here, under the lock the retire is decided in, until
+        // its program ended: a retire waits for it.
+        let running = Executing::start(self);
         let spawned = self.answer_apart(number, "exec", move |connection| {
             let gone = || connection.incoming().is_closed();
-            match crate::exec::run(&exec, gone) {
+            let outcome = crate::exec::run(&exec, gone);
+            // Its program ended: a window from here (`Executing::drop`).
+            drop(running);
+            match outcome {
                 Ok(output) => wire::exec_result(&answer_id, &output),
                 Err(error) => wire::exec_error(&answer_id, &error),
             }
@@ -1756,6 +2045,10 @@ impl Server {
         command: impl FnOnce(u64) -> Result<Value, String>,
     ) -> Result<Option<Value>, String> {
         let mut state = self.state.lock().unwrap();
+        // The retire already decided: a command sent now would be cut.
+        if state.stopping {
+            return Err("the server is stopping".into());
+        }
         let attachment = state
             .client(number)
             .and_then(|client| client.attached.iter().find(|a| a.session == session))
@@ -1765,12 +2058,84 @@ impl Server {
             .process
             .upgrade()
             .ok_or("that session's agent stopped")?;
-        // Held while the command is written, so its response can't reach
-        // the forwarder before its id is known.
-        let mut pending = attachment.pending.lock().unwrap();
+        let pending = attachment.pending.clone();
+        // Held while the command is written and noted, so its response can't
+        // reach the forwarder before its id is known.
+        let mut pending = pending.lock().unwrap();
         let ours = process.relay(command).map_err(|err| format!("{err:#}"))?;
-        pending.insert(ours, id);
+        pending.insert(ours.clone(), id);
+        // Noted under this lock, the one the taps' reader needs to note the
+        // answer: the command always counts before its answer does. It is
+        // one more thing a retire waits for, and one more over the quiet
+        // window, whatever it is.
+        state.stirred();
+        if let Some(session) = state.session(session) {
+            session.unanswered.insert(ours);
+        }
+        drop(pending);
         Ok(None)
+    }
+
+    /// Tap generation `generation` of session `id`'s agent for what its
+    /// relayed commands leave running, on a thread of its own: the agent
+    /// writes answers and events to the taps in one order (`PiProcess::tap`),
+    /// the order this bookkeeping needs.
+    fn watch_later(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+        records: async_channel::Receiver<Value>,
+    ) -> Result<(), String> {
+        let server = self.clone();
+        let session = id.to_string();
+        std::thread::Builder::new()
+            .name(format!("session-{id}-relayed"))
+            .spawn(move || server.watch(&session, generation, &records))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Follow session `id`'s agent for what a retire waits on, until its
+    /// output ends: whether a run is going, which commands it answered, and
+    /// the last thing it wrote, which holds the quiet window open.
+    fn watch(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+        records: &async_channel::Receiver<Value>,
+    ) {
+        while let Ok(record) = records.recv_blocking() {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.live(id, generation).is_none() {
+                    return;
+                }
+                // Any record, whatever it says: an agent with nothing to do
+                // is silent.
+                state.quiet_since = Instant::now();
+                let answer = record["id"].as_str().unwrap_or_default();
+                if let Some(session) = state.live(id, generation) {
+                    match record["type"].as_str() {
+                        Some("agent_start") => session.agent_running = true,
+                        Some("agent_settled") => session.agent_running = false,
+                        Some("response") => {
+                            session.unanswered.remove(answer);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.apply_retire();
+        }
+        // Its tap is gone: the agent's output ended (its exit is noted where
+        // it follows), or it was dropped for being full, and with it what the
+        // watcher hadn't read yet.
+        let mut state = self.state.lock().unwrap();
+        if let Some(session) = state.live(id, generation)
+            && !session.process.ended()
+        {
+            session.lost_accounting = true;
+        }
     }
 
     /// Start an agent in `cwd` (`~` is this account's home), by `launch`
@@ -1833,6 +2198,9 @@ impl Server {
     fn start(self: &Arc<Self>, start: Start) -> Result<(), String> {
         let (process, incoming) =
             Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?;
+        // Tapped before anyone can choose it: no answer to a command relayed
+        // to it is missed (`tapped`).
+        let records = tapped(&process);
         let id = start.id;
         {
             let mut state = self.state.lock().unwrap();
@@ -1840,6 +2208,8 @@ impl Server {
                 process.shutdown(STOP_GRACE);
                 return Err("the server is stopping".into());
             }
+            // Started: its silence from before doesn't count.
+            state.stirred();
             state.sessions.push(Session {
                 id: id.clone(),
                 title: start.title,
@@ -1849,6 +2219,9 @@ impl Server {
                 launch: start.launch,
                 questions: Vec::new(),
                 running: false,
+                agent_running: false,
+                unanswered: Default::default(),
+                lost_accounting: false,
                 background: Default::default(),
                 ended: None,
                 closing: false,
@@ -1862,6 +2235,7 @@ impl Server {
             state.announce();
         }
         self.follow_later(&id, 0, incoming)?;
+        self.watch_later(&id, 0, records)?;
         self.remember_file_later(&id);
         Ok(())
     }
@@ -1899,6 +2273,8 @@ impl Server {
         // agent's exit is no failure.
         let (old, launch, attached) = {
             let mut state = self.state.lock().unwrap();
+            // Restarted: its silence, and the one from before it, are over.
+            state.stirred();
             let session = state.session(id).ok_or(NO_SESSION)?;
             session.closing = true;
             // Restarted: a close waiting to stop it is undone.
@@ -1939,16 +2315,25 @@ impl Server {
         session.closing = false;
         session.questions.clear();
         session.running = false;
+        // Everything the agent that just stopped left behind went with it:
+        // its commands and their answers, its run, the work it left running,
+        // and what the watcher could no longer account for.
+        session.unanswered.clear();
+        session.agent_running = false;
+        session.lost_accounting = false;
+        session.background.clear();
         session.restored = false;
         session.cwd = cwd;
         session.launch = launch;
         let generation = session.generation;
         let started = match spawned {
             Ok((process, incoming)) => {
+                // Tapped before it is the session's: no answer is missed.
+                let records = tapped(&process);
                 session.process = process;
                 session.ended = None;
                 session.session_file = resume;
-                Some(incoming)
+                Some((records, incoming))
             }
             Err(why) => {
                 session.ended = Some(format!("could not start the agent again: {why}"));
@@ -1962,9 +2347,11 @@ impl Server {
             let _ = connection.send(&wire::detached(id, "the session's agent restarted"));
         }
         drop(state);
+        self.apply_retire();
         eprintln!("session {id}: restarted");
-        if let Some(incoming) = started {
+        if let Some((records, incoming)) = started {
             self.follow_later(id, generation, incoming)?;
+            self.watch_later(id, generation, records)?;
             self.remember_file_later(id);
         }
         Ok(())
@@ -2054,12 +2441,19 @@ impl Server {
             Some(why) => {
                 session.ended = Some(why);
                 session.running = false;
+                session.agent_running = false;
+                // Its agent is gone: so are its commands, their answers and
+                // whatever its watcher could no longer account for.
+                session.unanswered.clear();
+                session.lost_accounting = false;
                 session.background.clear();
                 session.questions.clear();
                 state.refresh(id);
             }
         }
         state.announce();
+        drop(state);
+        self.apply_retire();
     }
 
     /// Client `number` stops following `session`, which runs on.
@@ -2130,6 +2524,8 @@ impl Server {
                     state.touched(&id);
                 }
             }
+            drop(state);
+            server.apply_retire();
         });
     }
 
@@ -2220,6 +2616,20 @@ impl Server {
 /// `cwd` as typed, `~` expanded, if it is a folder.
 pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
     wire::resolve_folder(cwd, paths::home().as_deref())
+}
+
+/// How many records a session's watcher may have waiting: the tap drops a
+/// sink it can't fill (`PiProcess::tap`), and the watcher then counts the
+/// session busy until its agent exits or restarts ([`Session::busy`]).
+const WATCH_BACKLOG: usize = 4096;
+
+/// `process`, tapped before it can be asked anything: what its agent writes
+/// from now on goes to the taps in one order (`PiProcess::tap`), the order
+/// its relayed commands' bookkeeping needs.
+fn tapped(process: &PiProcess) -> async_channel::Receiver<Value> {
+    let (sink, records) = async_channel::bounded(WATCH_BACKLOG);
+    process.tap(sink);
+    records
 }
 
 /// What `browse` answers for `path` (empty is the home).
@@ -2397,6 +2807,88 @@ fn is_question(record: &Value) -> bool {
 mod tests {
     use super::*;
 
+    /// A session of `server`, run in `dir`, whose agent is a shell that stays
+    /// up until it is stopped: its record stream is `incoming`.
+    #[cfg(unix)]
+    fn test_session(
+        server: &Arc<Server>,
+        id: &str,
+        dir: &std::path::Path,
+    ) -> (Arc<PiProcess>, async_channel::Receiver<Incoming>) {
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec cat > /dev/null".into()],
+            cwd: dir.to_path_buf(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let (process, incoming) = PiProcess::spawn(&spec).unwrap();
+        server.state.lock().unwrap().sessions.push(Session {
+            id: id.to_string(),
+            title: "test".into(),
+            cwd: dir.to_path_buf(),
+            process: process.clone(),
+            generation: 0,
+            launch: None,
+            questions: Vec::new(),
+            running: false,
+            agent_running: false,
+            unanswered: Default::default(),
+            lost_accounting: false,
+            background: Default::default(),
+            ended: None,
+            closing: false,
+            closed: None,
+            activity: Activity::Idle,
+            since: now_ms(),
+            session_file: None,
+            restored: false,
+        });
+        (process, incoming)
+    }
+
+    /// A watcher whose tap was dropped, as `PiProcess::tap` drops a full
+    /// sink, loses its accounting: the session counts as busy, so a retire
+    /// waits, until its agent exits.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_tap_keeps_the_session_busy_until_its_agent_exits() {
+        let dir = std::env::temp_dir().join(format!("gs-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = test_server("watch", None);
+        let (process, _incoming) = test_session(&server, "s1", &dir);
+
+        // What `Taps::publish` does with a sink that can't take a record.
+        let (sink, records) = async_channel::bounded(1);
+        assert!(sink.try_send(json!({"type": "agent_start"})).is_ok());
+        assert!(sink.try_send(json!({"type": "agent_settled"})).is_err());
+        sink.close();
+        server.watch("s1", 0, &records);
+
+        // Nothing can be known of it: no retire takes effect on it.
+        let mut state = server.state.lock().unwrap();
+        state.retiring = true;
+        assert!(state.session("s1").unwrap().busy());
+        assert!(matches!(state.retire_step(QUIET, false), Retire::Nothing));
+        drop(state);
+
+        // Its agent exits: there is nothing left of it to account for.
+        let (sent, incoming) = async_channel::unbounded();
+        sent.send_blocking(Incoming::Exited(Some(0))).unwrap();
+        drop(sent);
+        server.follow("s1", 0, &incoming);
+        // Out of the way: only the quiet window stands between it and the
+        // retire now.
+        assert!(matches!(
+            server.state.lock().unwrap().retire_step(QUIET, false),
+            Retire::Wait(_)
+        ));
+
+        process.shutdown(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_session_works_while_a_subagent_or_job_it_started_runs() {
         let mut background = std::collections::BTreeSet::new();
@@ -2415,6 +2907,36 @@ mod tests {
         // A subagent run to its end in the turn is never counted.
         assert!(!note_background(&mut background, &agent("failed")));
         assert!(!note_background(&mut background, &json!({"other": 1})));
+    }
+
+    #[test]
+    fn only_idle_says_when_the_server_retires() {
+        let stop = |fields: Value| {
+            let mut message = json!({"type": "stop_server"});
+            if let Some(fields) = fields.as_object() {
+                message.as_object_mut().unwrap().extend(fields.clone());
+            }
+            stop_when(&message)
+        };
+        assert!(matches!(stop(json!({})), Ok(When::Now)));
+        assert!(matches!(stop(json!({"when": "idle"})), Ok(When::Idle)));
+        // A `when` that is there says `idle`, or the server says why not.
+        for wrong in [
+            json!({"when": null}),
+            json!({"when": "now"}),
+            json!({"when": ""}),
+            json!({"when": "Idle"}),
+            json!({"when": " idle"}),
+            json!({"when": true}),
+            json!({"when": 1}),
+            json!({"when": ["idle"]}),
+        ] {
+            assert_eq!(
+                stop(wrong.clone()).unwrap_err(),
+                "when must be \"idle\"",
+                "{wrong}"
+            );
+        }
     }
 
     #[test]
@@ -2442,6 +2964,7 @@ mod tests {
             Paths::in_dir(&std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id())));
         Arc::new(Server {
             state: Mutex::default(),
+            quiet: QUIET,
             counter: AtomicU64::default(),
             pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
             tailnet: Mutex::new(Tailnet {

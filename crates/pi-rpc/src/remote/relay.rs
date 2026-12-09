@@ -199,6 +199,9 @@
 //!   a line longer than [`LOGIN_LINE_LIMIT`] isn't relayed);
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
+//! - `{"type":"retiring"}`: to the client that asked a server to retire when
+//!   idle (`stop_server` with `"when":"idle"`) while it still has work: the
+//!   retire is on, and the server keeps serving until it is idle.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
@@ -2315,6 +2318,13 @@ pub fn resolved(session: &str, id: &str) -> Value {
 
 pub fn detached(session: &str, reason: &str) -> Value {
     json!({"type": "detached", "session": session, "reason": reason})
+}
+
+/// `retiring`, to the client that asked a server to retire once idle
+/// (`stop_server` with `"when":"idle"`) while it still has work: the retire
+/// is on, and the server keeps serving until nothing is left.
+pub fn retiring() -> Value {
+    json!({"type": "retiring"})
 }
 
 pub fn refused(reason: &str) -> Value {

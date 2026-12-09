@@ -165,6 +165,8 @@ export GENTLE_SHELL_SERVER_DIR="$(mktemp -d)"
 ./target/release/gentle-shell-server stop
 ```
 
+`GENTLE_SHELL_SERVER_QUIET_SECS` shortens the quiet window a server waits before it takes a retire asked for with `{"type":"stop_server","when":"idle"}` (60 s by default), so a script or a test doesn't wait a minute; it takes whole seconds of 1 or more, and any other value leaves the default. The app's own tests set it to 2.
+
 To reach a server from the app over SSH, install the binary on the other machine (`packaging/server/install.sh` or `install.ps1` from a release, or copy it into `~/.local/bin` or anywhere on its PATH), check that `ssh user@host gentle-shell-server version` works without a prompt, then in an isolated app (above) add `ssh://user@host` under Configuration → Remote access → Machines. `localhost` works too when this machine runs sshd. `gentle-shell-server install` keeps it running (systemd on Linux, launchd on macOS, the Run key on Windows). `cargo test -p gentle-shell-server` drives a server end to end through `stdio` (with a stand-in agent on Unix) and through its local endpoint on every system.
 
 To try the install script before a release, package a server and point the script at the folder: `GENTLE_SERVER_BIN=target/release/gentle-shell-server packaging/server/package.sh aarch64-apple-darwin 9.9.9`, `(cd dist && shasum -a 256 gentle-shell-server-9.9.9-*.tar.gz > SHA256SUMS)`, then `GENTLE_SHELL_SERVER_BASE_URL=file://$PWD/dist sh packaging/server/install.sh --version 9.9.9 --prefix "$(mktemp -d)"`.

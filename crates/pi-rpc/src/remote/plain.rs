@@ -6,6 +6,7 @@
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
+//! `"stopWhenIdle": true` ([`stops_when_idle`]),
 //! `"terminalSessions": true`
 //! (it opens terminals for the same clients, on Linux and macOS,
 //! [`supports_terminal_sessions`]), the system it runs on
@@ -94,6 +95,13 @@ pub fn runs_login(hello: &Value) -> bool {
 /// one that doesn't say so, older or on Windows, has none.
 pub fn supports_terminal_sessions(hello: &Value) -> bool {
     hello["terminalSessions"] == true
+}
+
+/// Whether the server whose `hello` this is stops when a client asks it to
+/// retire once it is idle (`stop_server` with `"when":"idle"`). One that
+/// doesn't say so stops at once when asked, whatever `when` asks.
+pub fn stops_when_idle(hello: &Value) -> bool {
+    hello["stopWhenIdle"] == true
 }
 
 /// The system the server whose `hello` this is runs on, as Rust names it
@@ -203,5 +211,25 @@ mod tests {
         assert!(!runs_engram(&hello));
         hello["engram"] = json!(true);
         assert!(runs_engram(&hello));
+    }
+
+    #[test]
+    fn a_server_says_whether_it_retires_when_idle() {
+        let server = |fields: Value| {
+            let mut hello = hello();
+            hello
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            hello
+        };
+        // A server from before the message stops at once, if it stops at
+        // all: it doesn't say so.
+        assert!(!stops_when_idle(&hello()));
+        assert!(!stops_when_idle(&server(json!({"closeUndo": true}))));
+        assert!(stops_when_idle(&server(json!({"stopWhenIdle": true}))));
+        // Only `true` says so.
+        assert!(!stops_when_idle(&server(json!({"stopWhenIdle": "yes"}))));
+        assert!(!stops_when_idle(&server(json!({"stopWhenIdle": false}))));
     }
 }

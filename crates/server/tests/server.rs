@@ -20,9 +20,20 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `--append-system-prompt <file>`, or "resumed <file>" when started with
 /// `--session <file>`), `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
-/// is the command's `tag`, `run` and `settle` with a run's start and end,
-/// `crash` by exiting with 3, and an Agent UI event with the outcome
-/// widget, its `reply` back.
+/// is the command's `tag`, `run`, `turn` and `settle` with a run's start and
+/// end, `settle_later` with one whose end waits for the file it names, a
+/// `bash` naming `slow-bash:<file>` that ends with it, `subagent` leaving a
+/// subagent running, `ext` with an extension's own turn (a custom message,
+/// no prompt), `beats` with an agent that keeps writing for a while, `steer`
+/// with a steer's user message, `crash` by exiting with 3, and an Agent UI
+/// event with the
+/// outcome widget, its `reply` back. A `prompt` is answered and then enters a
+/// run as Pi writes it: its own user message (`message_start` with
+/// `role: "user"`), the prompt's text, or a rewritten one for a `/` command.
+/// Three of its messages say when that happens: `slow-start:<file>` answers
+/// and enters its run once the file exists, `late:` answers now and enters it
+/// at the next `turn`, and `drop:` answers and never enters one.
+/// `slow-fail:<file>` answers that it failed once the file exists.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -42,14 +53,88 @@ while IFS= read -r line; do
     *'"type":"get_state"'*) data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}" ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
+    *'"type":"steer"'*)
+      # A steer command: its text in the user's name, then its answer.
+      text=$(printf '%s' "$line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+      printf '{"type":"message_start","message":{"role":"user","content":"%s"}}\n' "$text" ;;
+    *'"type":"beats"'*)
+      # An agent that keeps writing: records long past one quiet window.
+      for beat in 1 2 3 4 5 6; do
+        printf '{"type":"tool_execution_update","toolCallId":"b","partialResult":{"content":[]}}\n'
+        sleep 0.4
+      done ;;
+    *'"type":"turn"'*)
+      # A run of the prompt `late:` left waiting: it enters it now.
+      if [ -s "$PWD/.late-prompt" ]; then
+        text=$(cat "$PWD/.late-prompt")
+        : > "$PWD/.late-prompt"
+        printf '{"type":"message_start","message":{"role":"user","content":"%s"}}\n' "$text"
+      fi
+      printf '{"type":"agent_start"}\n' ;;
+    *'"type":"ext"'*)
+      # An extension's own turn: it writes a custom message, then runs.
+      printf '{"type":"message_start","message":{"role":"custom","customType":"gentle-ui.event","display":true,"content":"extension"}}\n'
+      printf '{"type":"agent_start"}\n' ;;
+    *'"message":"slow-start:'*)
+      # Answered, and its run enters once the file it names exists.
+      path=$(printf '%s' "$line" | sed -n 's/.*slow-start:\([^"]*\)".*/\1/p')
+      printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
+      while [ ! -f "$path" ]; do sleep 0.05; done
+      printf '{"type":"message_start","message":{"role":"user","content":"slow-start:%s"}}\n' "$path"
+      printf '{"type":"agent_start"}\n'
+      continue ;;
+    *'"message":"late:'*)
+      # Answered now; its run, and the user message that says so, later.
+      text=$(printf '%s' "$line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+      printf '%s' "$text" > "$PWD/.late-prompt"
+      printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
+      continue ;;
+    *'"message":"drop:'*)
+      # Answered, and Pi never runs it.
+      printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
+      continue ;;
+    *'"message":"slow-fail:'*)
+      # A prompt it has taken (an event says so), failing once the file it
+      # names exists.
+      path=$(printf '%s' "$line" | sed -n 's/.*slow-fail:\([^"]*\)".*/\1/p')
+      printf '{"type":"tool_execution_start","toolCallId":"slow","toolName":"bash"}\n'
+      while [ ! -f "$path" ]; do sleep 0.05; done
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"no"}\n' "$id"
+      continue ;;
+    *'"type":"settle_later"'*)
+      # A turn's end, once the file it names exists.
+      path=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+      while [ ! -f "$path" ]; do sleep 0.05; done
+      printf '{"type":"agent_settled","aborted":false}\n' ;;
+    *'"type":"bash"'*)
+      # A `!cmd`: it ends once the file it names exists.
+      path=$(printf '%s' "$line" | sed -n 's/.*slow-bash:\([^"]*\)".*/\1/p')
+      if [ -n "$path" ]; then while [ ! -f "$path" ]; do sleep 0.05; done; fi ;;
+    *'"type":"subagent"'*)
+      printf '{"type":"tool_execution_end","result":{"details":{"gentleAgents":{"taskId":"t1","status":"running"}}}}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *gentle:desktop*)
+      data='{"disposition":"handled"}'
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"jobs\\":[]}}"]}\n' "$request" ;;
     *gentle-ui:event*)
+      data='{"disposition":"handled"}'
       reply=$(printf '%s' "$line" | sed -n 's/.*\\"reply\\":\\"\(relay-[0-9]*-\)\\".*/\1/p')
       printf '{"type":"extension_ui_request","id":"w","method":"setWidget","widgetKey":"gentle-ui.outcome","widgetLines":["{\\"id\\":\\"s\\",\\"ok\\":true,\\"reply\\":\\"%s\\"}"]}\n' "$reply" ;;
     *'"type":"crash"'*) exit 3 ;;
+    *'"type":"prompt"'*)
+      # Answered, then the user message it enters a run (or a steer, or a
+      # follow-up) with: Pi rewrites a `/` command it holds one of.
+      text=$(printf '%s' "$line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+      printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
+      case "$text" in
+        /*)
+          rest=$(printf '%s' "$text" | sed 's|^/[^ ][^ ]*[ ]*||')
+          printf '{"type":"message_start","message":{"role":"user","content":"<skill:rewritten>\\n\\n%s"}}\n' "$rest" ;;
+        *)
+          printf '{"type":"message_start","message":{"role":"user","content":"%s"}}\n' "$text" ;;
+      esac
+      continue ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
 done
@@ -77,6 +162,9 @@ impl Scratch {
         command
             .arg(arg)
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
+            // The retire's quiet window, short so these tests needn't wait
+            // a minute for it (`quiet_window` in `host.rs`).
+            .env("GENTLE_SHELL_SERVER_QUIET_SECS", "2")
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"));
         // A run from inside an agent tab inherits the tab's launch variables
         // (`GENTLE_UI_MODE`…), which the stand-in would answer with.
@@ -128,6 +216,42 @@ fn next(connection: &Connection, kind: &str) -> Value {
         if message["type"] == kind {
             return message;
         }
+    }
+}
+
+/// The next `response` to request `id`, other answers (of commands sent
+/// before it) skipped.
+fn answered(connection: &Connection, id: &str) -> Value {
+    loop {
+        let message = next(connection, "response");
+        if message["id"] == id {
+            return message;
+        }
+    }
+}
+
+/// Read `connection` until it ends, within `deadline`: what came first.
+fn until_closed(connection: &Connection, deadline: Duration) -> Vec<Value> {
+    let incoming = connection.incoming();
+    let mut seen = Vec::new();
+    while let Some(message) = plain::first_message(connection, deadline) {
+        seen.push(message);
+    }
+    assert!(
+        incoming.is_closed(),
+        "still connected after {deadline:?}: {seen:?}"
+    );
+    seen
+}
+
+/// Wait until nothing listens at `scratch`'s endpoint any more: the server
+/// stopped, and the next client starts a new one.
+fn server_is_gone(scratch: &Scratch) {
+    let endpoint = scratch.0.join("state/server.sock");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(&endpoint).is_ok() {
+        assert!(std::time::Instant::now() < until, "the server outlived it");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1785,6 +1909,624 @@ fn stop_ends_the_server_and_its_sessions() {
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
 }
 
+/// How long the tests' agents must be quiet for a retire: the server's
+/// `GENTLE_SHELL_SERVER_QUIET_SECS`, which `Scratch::command` sets to 2.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// The server is still serving: a retire asked for has not stopped it.
+fn assert_serving(scratch: &Scratch) {
+    let status = scratch.command("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).starts_with("running"),
+        "the server stopped too early: {status:?}"
+    );
+}
+
+/// Wait for the retire to take effect and check it took at least a full
+/// window: `since` is taken just before the last thing the test did that
+/// starts the window over (a client input that reaches an agent, or an
+/// agent's own record), so an earlier exit is one reusing silence from
+/// before it. Then the sessions must come back with their ids.
+fn retires_after_the_window(
+    scratch: &Scratch,
+    client: &Connection,
+    session: &str,
+    since: std::time::Instant,
+) {
+    let seen = until_closed(client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than one window: it reused silence from before {seen:?}"
+    );
+    server_is_gone(scratch);
+    let again = scratch.client();
+    again.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(
+        next(&again, "sessions")["sessions"][0]["id"],
+        session,
+        "the session did not come back"
+    );
+}
+
+/// Open a session in the scratch's project, attach, and give back its id.
+fn attached(scratch: &Scratch) -> (Connection, String) {
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    (client, session)
+}
+
+/// Nothing runs, but no agent has been quiet a window yet: the server says
+/// the retire is on and waits for one.
+#[test]
+fn an_idle_server_asked_to_retire_waits_for_a_quiet_window() {
+    let scratch = Scratch::new("window");
+    let since = std::time::Instant::now();
+    let (client, session) = attached(&scratch);
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A turn running and a question open keep it, whatever the window says; a
+/// window after both are over, it stops.
+#[test]
+fn a_running_turn_and_an_open_question_hold_the_retire() {
+    let scratch = Scratch::new("retire");
+    let (client, session) = attached(&scratch);
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    send("1", json!({"type": "run"}));
+    listed_now(&client, "working");
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    send("2", json!({"type": "ask", "tag": "q1"}));
+    listed_now(&client, "waiting");
+    // The turn ends with the question open: still nothing to stop for.
+    send("3", json!({"type": "settle"}));
+    assert_serving(&scratch);
+    // Answered, only the window is left, and it starts at the answer.
+    let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+    let since = std::time::Instant::now();
+    client.send(&answer).unwrap();
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A command that hasn't answered holds it past the window: the answer is
+/// what leaves only the window in the way.
+#[test]
+fn a_command_waiting_for_its_answer_holds_the_retire_past_the_window() {
+    let scratch = Scratch::new("bash");
+    let (client, session) = attached(&scratch);
+    let end = scratch.0.join("end-bash");
+    let command = json!({"type": "bash", "command": format!("slow-bash:{}", end.display())});
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::request(&session, "1", command))
+        .unwrap();
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // Past the window, with its answer still due: it serves on.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    assert_serving(&scratch);
+    std::fs::write(&end, "go").unwrap();
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// Any record restarts the window: an agent that keeps writing holds the
+/// retire well past one window, and a window after it falls silent, it stops.
+#[test]
+fn the_quiet_window_restarts_with_every_record() {
+    let scratch = Scratch::new("beats");
+    let (client, session) = attached(&scratch);
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // Six records, 0.4 s apart: longer than the window from its admission.
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::request(&session, "b", json!({"type": "beats"})))
+        .unwrap();
+    assert_eq!(answered(&client, "b")["id"], "b");
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A prompt answered and then silent: after the window the server stops,
+/// which is the one way this can still cut a run Pi hasn't started.
+#[test]
+fn a_prompt_left_silent_for_the_window_lets_it_stop() {
+    let scratch = Scratch::new("drops");
+    let (client, session) = attached(&scratch);
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::request(
+            &session,
+            "p",
+            json!({"type": "prompt", "message": "drop:never"}),
+        ))
+        .unwrap();
+    assert_eq!(answered(&client, "p")["id"], "p");
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A failing answer that comes after the client that sent it is gone still
+/// frees the command: the retire waits for it, not for that client.
+#[test]
+fn a_failing_answer_after_its_client_left_frees_the_retire() {
+    let scratch = Scratch::new("gone");
+    let (client, session) = attached(&scratch);
+    let answer = scratch.0.join("answer");
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "prompt", "message": format!("slow-fail:{}", answer.display())}),
+        ))
+        .unwrap();
+    // The agent has it: the server relayed it, so its answer is due.
+    while next(&client, "event")["record"]["type"] != "tool_execution_start" {}
+    drop(client);
+
+    let waiting = scratch.client();
+    waiting
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&waiting, "retiring"), json!({"type": "retiring"}));
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    assert_serving(&scratch);
+    // Nothing is attached when the answer comes: the session hears it.
+    std::fs::write(&answer, "go").unwrap();
+    retires_after_the_window(&scratch, &waiting, &session, since);
+}
+
+/// Restarted, a session forgets the work its old agent left running: what
+/// the killed agent started can no longer finish, so only the window is left.
+#[test]
+fn a_restart_forgets_the_work_its_old_agent_left_running() {
+    let scratch = Scratch::new("restartbg");
+    let project = scratch.project().join("project");
+    let (client, session) = attached(&scratch);
+    client
+        .send(&relay::request(&session, "1", json!({"type": "subagent"})))
+        .unwrap();
+    next(&client, "response");
+    listed_now(&client, "working");
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "detached")["reason"],
+        "the session's agent restarted"
+    );
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// An extension's own turn (a custom message, no prompt) with a prompt
+/// waiting: the records it writes keep the window open.
+#[test]
+fn an_extension_turn_keeps_the_window_open_while_it_writes() {
+    let scratch = Scratch::new("extturn");
+    let (client, session) = attached(&scratch);
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    send("b", json!({"type": "prompt", "message": "late:second"}));
+    assert_eq!(answered(&client, "b")["id"], "b");
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    send("x", json!({"type": "ext"}));
+    listed_now(&client, "working");
+    let since = std::time::Instant::now();
+    send("e", json!({"type": "settle"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A follow-up answered during a run, then the run's end: both are records
+/// inside the window, and a window after them the server stops.
+#[test]
+fn a_follow_up_answered_during_a_run_keeps_the_window_open() {
+    let scratch = Scratch::new("followup");
+    let (client, session) = attached(&scratch);
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    send("a", json!({"type": "run"}));
+    listed_now(&client, "working");
+    send(
+        "b",
+        json!({"type": "prompt", "message": "late:after", "streamingBehavior": "followUp"}),
+    );
+    assert_eq!(answered(&client, "b")["id"], "b");
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    let since = std::time::Instant::now();
+    send("e", json!({"type": "settle"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A steer command and a follow-up with the same text, while a run goes:
+/// their records, not their identity, are what the retire goes by.
+#[test]
+fn a_steer_and_a_follow_up_with_the_same_text_keep_the_window_open() {
+    let scratch = Scratch::new("sametext");
+    let (client, session) = attached(&scratch);
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    send("a", json!({"type": "run"}));
+    listed_now(&client, "working");
+    send("s", json!({"type": "steer", "message": "continue"}));
+    assert_eq!(answered(&client, "s")["id"], "s");
+    send(
+        "f",
+        json!({"type": "prompt", "message": "continue", "streamingBehavior": "followUp"}),
+    );
+    assert_eq!(answered(&client, "f")["id"], "f");
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    let since = std::time::Instant::now();
+    send("e", json!({"type": "settle"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A `/` prompt, which Pi writes back rewritten: its records keep the
+/// window open, and the window is all that is left.
+#[test]
+fn a_slash_prompt_keeps_the_window_open() {
+    let scratch = Scratch::new("slash");
+    let (client, session) = attached(&scratch);
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::request(
+            &session,
+            "s",
+            json!({"type": "prompt", "message": "/skill:docs look"}),
+        ))
+        .unwrap();
+    assert_eq!(answered(&client, "s")["id"], "s");
+    while next(&client, "event")["record"]["type"] != "message_start" {}
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// An older turn's end while a prompt is still waiting: the end is a record
+/// inside the window, and what stops the server is the window after it.
+#[test]
+fn an_older_settle_while_a_prompt_waits_keeps_the_window_open() {
+    let scratch = Scratch::new("oldstart");
+    let (client, session) = attached(&scratch);
+    let settle = scratch.0.join("allow-settle");
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    send("a", json!({"type": "run"}));
+    listed_now(&client, "working");
+    send("b", json!({"type": "prompt", "message": "late:next"}));
+    assert_eq!(answered(&client, "b")["id"], "b");
+    let since = std::time::Instant::now();
+    send(
+        "e",
+        json!({"type": "settle_later", "path": settle.to_str().unwrap()}),
+    );
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    std::fs::write(&settle, "go").unwrap();
+    while next(&client, "event")["record"]["type"] != "agent_settled" {}
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// Two prompts answered before the first turn began, then the turns: their
+/// records keep the window open, one window after them it stops.
+#[test]
+fn two_prompts_before_a_start_keep_the_window_open() {
+    let scratch = Scratch::new("queued");
+    let (client, session) = attached(&scratch);
+    let send = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    for (id, text) in [("a", "late:first"), ("b", "late:second")] {
+        send(id, json!({"type": "prompt", "message": text}));
+        assert_eq!(answered(&client, id)["id"], id);
+    }
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    send("t", json!({"type": "turn"}));
+    listed_now(&client, "working");
+    let since = std::time::Instant::now();
+    send("e", json!({"type": "settle"}));
+    assert_serving(&scratch);
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// Answering a question, or restarting the session, after the window had
+/// already passed starts it over: the retire waits a full window from it,
+/// never reusing the silence from before.
+#[test]
+fn clearing_an_old_question_starts_a_fresh_retirement_window() {
+    for restart in [false, true] {
+        let scratch = Scratch::new(if restart { "qrestart" } else { "qanswer" });
+        let (client, session) = attached(&scratch);
+        client
+            .send(&relay::request(
+                &session,
+                "a",
+                json!({"type": "ask", "tag": "q"}),
+            ))
+            .unwrap();
+        assert_eq!(answered(&client, "a")["id"], "a");
+        client
+            .send(&json!({"type": "stop_server", "when": "idle"}))
+            .unwrap();
+        assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+        std::thread::sleep(QUIET + Duration::from_millis(400));
+
+        let project = scratch.project().join("project");
+        let message = if restart {
+            relay::restart(&session, project.to_str().unwrap(), None, None)
+        } else {
+            relay::answer_to(&session, "q", &pi_rpc::UiAnswer::Confirmed(true))
+        };
+        let since = std::time::Instant::now();
+        client.send(&message).unwrap();
+        let seen = until_closed(&client, Duration::from_secs(20));
+        let elapsed = since.elapsed();
+        assert!(
+            elapsed >= QUIET,
+            "restart={restart}: EOF after {elapsed:?}, less than one window: {seen:?}"
+        );
+    }
+}
+
+/// Opening a session starts a fresh window: a retire asked for right after
+/// it waits one from the open, not the silence that came before.
+#[test]
+fn opening_a_session_starts_a_fresh_retirement_window() {
+    let scratch = Scratch::new("qopen");
+    let client = scratch.client();
+    // Long enough that the silence since the server started has passed.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    let project = scratch.project().join("project");
+    let since = std::time::Instant::now();
+    client
+        .send(&relay::open("o", project.to_str().unwrap()))
+        .unwrap();
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    let seen = until_closed(&client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than one window: {seen:?}"
+    );
+    server_is_gone(&scratch);
+    // Its session comes back.
+    let again = scratch.client();
+    again.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&again, "sessions");
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+/// Closing a session's agent starts a fresh window too: the agent it stops
+/// was live until then.
+#[test]
+fn closing_a_session_starts_a_fresh_retirement_window() {
+    let scratch = Scratch::new("qclose");
+    let (client, session) = attached(&scratch);
+    // Long enough that the silence since the attach has passed.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    let since = std::time::Instant::now();
+    client.send(&relay::close(&session)).unwrap();
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    let seen = until_closed(&client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than one window: {seen:?}"
+    );
+}
+
+/// An open terminal session holds the retire: its shell runs on the
+/// server, so nothing is idle. Closing it starts a fresh window, and only
+/// after that one does the server stop.
+#[test]
+fn an_open_terminal_session_holds_the_retire_until_it_closes() {
+    let scratch = Scratch::new("qterm");
+    let (client, session) = attached(&scratch);
+    let project = scratch.project().join("project");
+    client
+        .send(&json!({"type": "terminal_open", "id": "t1", "cwd": project, "rows": 24, "cols": 80}))
+        .unwrap();
+    let terminal = next(&client, "terminal_opened")["terminal"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Long enough that the silence since the server started has passed: a
+    // server that didn't count the shell would stop now.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // Past the window, with its shell still open: it serves on.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    assert_serving(&scratch);
+    let since = std::time::Instant::now();
+    client
+        .send(&json!({"type": "terminal_close", "id": "t2", "terminal": terminal}))
+        .unwrap();
+    next(&client, "terminal_closed");
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// A running `exec` holds the retire, as a shell does: the program it runs
+/// is the machine's work. Its end starts a fresh window, and only after
+/// that one does the server stop.
+#[test]
+fn a_running_exec_holds_the_retire_until_it_ends() {
+    let scratch = Scratch::new("qexec");
+    let (client, session) = attached(&scratch);
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let end = project.join("end-exec");
+    client
+        .send(&exec(
+            "x1",
+            &project,
+            &[
+                "sh",
+                "-c",
+                "echo $$ > exec.pid; until [ -f end-exec ]; do sleep 0.05; done",
+            ],
+            json!({"timeoutMs": 60_000}),
+        ))
+        .unwrap();
+    appears(&project.join("exec.pid"));
+    // Long enough that the silence since the server started has passed: a
+    // server that didn't count the program would stop now.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // Past the window, with the program still running: it serves on.
+    std::thread::sleep(QUIET + Duration::from_millis(400));
+    assert_serving(&scratch);
+    let since = std::time::Instant::now();
+    std::fs::write(&end, "go").unwrap();
+    retires_after_the_window(&scratch, &client, &session, since);
+}
+
+/// Without `when`, `stop_server` stops at once as it always did: a turn
+/// running is cut, and the session still comes back with its id.
+#[test]
+fn stop_server_without_when_stops_at_once_mid_turn() {
+    let scratch = Scratch::new("stopnow");
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "1", json!({"type": "run"})))
+        .unwrap();
+    next(&client, "response");
+    listed_now(&client, "working");
+
+    // It never settles: the server went away with the turn running.
+    client.send(&json!({"type": "stop_server"})).unwrap();
+    let seen = until_closed(&client, Duration::from_secs(20));
+    assert!(
+        !seen
+            .iter()
+            .any(|message| message["type"] == "event"
+                && message["record"]["type"] == "agent_settled"),
+        "{seen:?}"
+    );
+    server_is_gone(&scratch);
+    let client = scratch.client();
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions");
+    assert_eq!(listed["sessions"][0]["id"], session.as_str(), "{listed}");
+}
+
+/// Only this machine's own programs stop the server, and a route that may
+/// not stop it may not ask it to retire either.
+#[test]
+fn a_client_that_may_not_stop_the_server_cannot_retire_it_when_idle() {
+    let scratch = Scratch::new("gate");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 8);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .arg("--tailnet-allow-identified")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (stranger, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    for message in [
+        json!({"type": "stop_server"}),
+        json!({"type": "stop_server", "when": "idle"}),
+    ] {
+        stranger.send(&message).unwrap();
+        assert_eq!(
+            next(&stranger, "error")["message"],
+            "unknown message type \"stop_server\""
+        );
+    }
+    // Nothing retired: the server serves this client and this machine's.
+    stranger.send(&json!({"type": "list"})).unwrap();
+    next(&stranger, "sessions");
+    let local = scratch.client();
+    local.send(&json!({"type": "list"})).unwrap();
+    next(&local, "sessions");
+}
+
 /// `pi_rpc::remote::ssh::connect` as the app runs it, with a stand-in
 /// `ssh` found first on the search PATH: it logs its arguments and runs the
 /// remote command in `sh`, as sshd would in the login shell, on the PATH
@@ -2451,6 +3193,13 @@ fn the_host_keeps_the_machine_list_and_says_where_the_host_moved() {
     assert_eq!(again.moved, None);
 }
 
+/// The next `sessions` whose first entry is in `state`, asked for again: a
+/// change announced meanwhile may have gone out before the answer.
+fn listed_now(connection: &Connection, state: &str) -> Value {
+    connection.send(&json!({"type": "list"})).unwrap();
+    listed_as(connection, state)
+}
+
 /// The next `sessions` whose first entry is in `state`.
 fn listed_as(connection: &Connection, state: &str) -> Value {
     loop {
@@ -3048,9 +3797,10 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "terminalSessions": true,
-        "os": std::env::consts::OS});
+        "engram": true, "files": true, "login": true, "stopWhenIdle": true,
+        "terminalSessions": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
+    assert!(plain::stops_when_idle(&hello));
     assert!(plain::runs_exec(&hello));
     assert!(plain::runs_login(&hello));
     assert!(plain::runs_engram(&hello));
