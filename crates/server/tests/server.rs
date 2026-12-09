@@ -2426,6 +2426,56 @@ fn a_close_of_a_session_that_is_not_there_leaves_the_window_alone() {
     );
 }
 
+/// The same for an `open` refused for a folder that isn't there: it starts
+/// nothing, so it can't defer the retire either.
+#[test]
+fn an_open_for_a_folder_that_is_not_there_leaves_the_window_alone() {
+    let scratch = Scratch::new("qfoldergone");
+    let (client, session) = attached(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "a",
+            json!({"type": "ask", "tag": "q"}),
+        ))
+        .unwrap();
+    assert_eq!(answered(&client, "a")["id"], "a");
+    // The open question holds the retire, so nothing is decided yet.
+    client
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .unwrap();
+    assert_eq!(next(&client, "retiring"), json!({"type": "retiring"}));
+    // The answer is the last thing that reaches the agent: the window
+    // starts there, and ends a full one after it.
+    let since = std::time::Instant::now();
+    let answer = relay::answer_to(&session, "q", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    // Long after that answer, well before the window ends, an `open` for a
+    // folder that isn't there.
+    std::thread::sleep(Duration::from_millis(1500));
+    let project = scratch.project().join("project");
+    client
+        .send(&relay::open("gone", project.join("gone").to_str().unwrap()))
+        .unwrap();
+    let refused = next(&client, "error");
+    assert_eq!(refused["id"], "gone");
+    let why = refused["message"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("gone") && !why.contains("stopping"),
+        "not the folder's answer: {refused}"
+    );
+    let seen = until_closed(&client, Duration::from_secs(20));
+    let elapsed = since.elapsed();
+    assert!(
+        elapsed >= QUIET,
+        "EOF after {elapsed:?}, less than one window: {seen:?}"
+    );
+    assert!(
+        elapsed < QUIET + Duration::from_secs(1),
+        "EOF after {elapsed:?}: the open of a folder that isn't there started the window over: {seen:?}"
+    );
+}
+
 /// The stand-in, shaped so that a test catches the server once the retire is
 /// decided but before it exits: `get_state` touches `stopping` and holds its
 /// answer for two seconds, and `started` counts the agents that really began
@@ -2466,6 +2516,14 @@ fn a_decided_retire_refuses_open_before_resolving_the_launcher() {
         .send(&json!({"type": "stop_server", "when": "idle"}))
         .unwrap();
     appears(&project.join("stopping"));
+    // Whatever the folder: refused before it is resolved.
+    client
+        .send(&relay::open("gone", project.join("gone").to_str().unwrap()))
+        .unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type": "error", "id": "gone", "message": "the server is stopping"})
+    );
     std::fs::rename(&agent, agent.with_extension("off")).unwrap();
     client
         .send(&relay::open("late", project.to_str().unwrap()))

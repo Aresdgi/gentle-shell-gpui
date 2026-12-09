@@ -507,11 +507,12 @@ enum Retire {
 
 /// A program being started here for a client (`State::starting`: the
 /// terminal sessions in `crate::terminal`, the sign-in helpers in
-/// `crate::login`, a session's agent in `Server::start` and
-/// `Server::restart`): counted under the lock the retire is decided in,
-/// before it starts or its agent is resolved, and dropped once it is where
-/// the retire sees it run, so nothing is admitted and then cut. That lock is
-/// what refuses it, too, once the retire is decided.
+/// `crate::login`, a session's agent in `Server::start`, and the folder
+/// `Server::open` and `Server::restart` resolve before it): counted under
+/// the lock the retire is decided in, before it starts or its agent is
+/// resolved, and dropped once it is where the retire sees it run, so
+/// nothing is admitted and then cut. That lock is what refuses it, too,
+/// once the retire is decided.
 struct Starting(Arc<Server>);
 
 impl Starting {
@@ -2239,6 +2240,10 @@ impl Server {
         launch: Option<Launch>,
         resume: Option<String>,
     ) -> Result<String, String> {
+        // Admitted before its folder is resolved: once the retire is decided
+        // this starts nothing, whatever the folder is, and a folder that
+        // isn't there starts nothing either (`Starting`).
+        let _admitted = Starting::start(self)?;
         let cwd = folder(cwd)?;
         let title = cwd
             .file_name()
