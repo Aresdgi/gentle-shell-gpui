@@ -3,7 +3,8 @@
 //! [`Saved`]. A session is saved when it opens, its conversation file kept
 //! up to date while it runs, and removed only when a client closes it or
 //! its agent exits with 0: a server that stops, is restarted or loses its
-//! machine keeps them all.
+//! machine keeps them all. One saved with a turn running says so
+//! ([`Saved::interrupted`]), so the restart offers to resume it.
 
 use std::path::Path;
 
@@ -22,17 +23,27 @@ pub struct Saved {
     pub session_file: Option<String>,
     /// How its agent was started, when a client on this machine chose.
     pub launch: Option<Launch>,
+    /// There is a turn to resume: one was running when this was written (a
+    /// stop, a crash or a power loss cut it), or one an earlier save cut and
+    /// nobody has resumed since. Written when a turn starts and when it ends,
+    /// and left out while there is none, so a server from before the field
+    /// reads the file as it always did.
+    pub interrupted: bool,
 }
 
 impl Saved {
     fn to_json(&self) -> Value {
-        json!({
+        let mut entry = json!({
             "id": self.id,
             "title": self.title,
             "cwd": self.cwd,
             "sessionFile": self.session_file,
             "launch": self.launch.as_ref().map(Launch::to_json),
-        })
+        });
+        if self.interrupted {
+            entry["interrupted"] = json!(true);
+        }
+        entry
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -48,6 +59,7 @@ impl Saved {
             cwd: text("cwd")?,
             session_file: text("sessionFile"),
             launch,
+            interrupted: value["interrupted"] == true,
         })
     }
 }
@@ -137,6 +149,7 @@ mod tests {
                 title: "web".into(),
                 cwd: "/home/me/web".into(),
                 session_file: Some("/home/me/.pi/s.jsonl".into()),
+                interrupted: true,
                 launch: Some(Launch {
                     env: vec![("GENTLE_UI_MODE".into(), "full".into())],
                     system_prompt: Some("/app/agent-instructions.md".into()),
@@ -150,16 +163,37 @@ mod tests {
                 cwd: "/home/me/api".into(),
                 session_file: None,
                 launch: None,
+                interrupted: false,
             },
         ];
         write(&path, &list).unwrap();
         assert_eq!(read(&path).unwrap(), list);
+        // Only a session whose turn was cut says so, so a file with nothing
+        // cut reads as it did before the field existed.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("interrupted").count(), 1, "{text}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_from_before_the_field_reads_as_nothing_cut() {
+        let dir = scratch("before");
+        let path = dir.join("sessions.json");
+        std::fs::write(
+            &path,
+            r#"[{"id":"a","title":"t","cwd":"/x","sessionFile":null,"launch":null}]"#,
+        )
+        .unwrap();
+        let read_back = read(&path).unwrap();
+        assert_eq!(read_back.len(), 1);
+        // A server that didn't know the field saved no turn to resume.
+        assert!(!read_back[0].interrupted);
         let _ = std::fs::remove_dir_all(dir);
     }
 

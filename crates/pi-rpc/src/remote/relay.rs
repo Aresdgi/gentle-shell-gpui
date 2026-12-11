@@ -154,7 +154,9 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `interrupted` while the turn it was running when it was last saved
+//!   hasn't been resumed, and `closed` while one closed with `undo` waits to
+//!   stop.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
@@ -163,7 +165,8 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records).
+//!   questions (`extension_ui_request` records); a session whose turn was
+//!   cut adds `interrupted` ([`interrupted_snapshot`]).
 //! - `{"type":"event","session":"…","record":{…}}`
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
@@ -1881,6 +1884,10 @@ pub struct SessionInfo {
     /// The server brought it back after a restart and it hasn't run since:
     /// its conversation is there, what was running then was interrupted.
     pub restored: bool,
+    /// Its server holds a turn to resume: one was running when it was last
+    /// saved (a stop, a crash, a reboot cut it), or one an earlier save cut
+    /// and nobody has resumed since. Its tab says so and offers to.
+    pub interrupted: bool,
     /// A client closed it with `undo`: its agent still runs, out of every
     /// list a person sees, until attaching undoes the close or it stops.
     pub closed: bool,
@@ -1897,6 +1904,7 @@ impl SessionInfo {
             since: None,
             error: None,
             restored: false,
+            interrupted: false,
             closed: false,
         }
     }
@@ -1917,6 +1925,9 @@ impl SessionInfo {
         }
         if self.restored {
             entry["restored"] = json!(true);
+        }
+        if self.interrupted {
+            entry["interrupted"] = json!(true);
         }
         if self.closed {
             entry["closed"] = json!(true);
@@ -1948,6 +1959,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 since: entry["since"].as_u64(),
                 error: text(entry, "error"),
                 restored: entry["restored"] == true,
+                interrupted: entry["interrupted"] == true,
                 closed: entry["closed"] == true,
             })
         })
@@ -2299,6 +2311,21 @@ pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
 pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {
     json!({"type": "snapshot", "session": session, "messages": messages, "state": state,
         "questions": questions})
+}
+
+/// The [`snapshot`] of a session whose turn was cut while it was saved: it
+/// says `interrupted`, so the tab offers to resume it instead of going on by
+/// itself. An app that doesn't know the field ignores it, as if the turn had
+/// simply ended.
+pub fn interrupted_snapshot(
+    session: &str,
+    messages: Value,
+    state: Value,
+    questions: Vec<Value>,
+) -> Value {
+    let mut message = snapshot(session, messages, state, questions);
+    message["interrupted"] = json!(true);
+    message
 }
 
 pub fn event(session: &str, record: Value) -> Value {
@@ -3297,6 +3324,15 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_snapshot_says_so_and_an_ordinary_one_does_not() {
+        let running = interrupted_snapshot("7", json!([]), json!({}), Vec::new());
+        assert_eq!(running["type"], "snapshot");
+        assert_eq!(running["interrupted"], json!(true));
+        let ordinary = snapshot("7", json!([]), json!({}), Vec::new());
+        assert!(ordinary.get("interrupted").is_none(), "{ordinary}");
+    }
+
+    #[test]
     fn a_desktop_payload_must_be_an_object_with_a_short_request_id() {
         for payload in [
             json!("not json"),
@@ -3330,10 +3366,25 @@ mod tests {
                 since: Some(1_700_000_000_000),
                 error: Some("the agent exited with code 1".into()),
                 restored: true,
+                interrupted: true,
                 closed: true,
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);
+        // The turn a server cut is said so; one it didn't stays silent.
+        let cut = sessions(&[SessionInfo {
+            interrupted: true,
+            ..SessionInfo::named("d", "web")
+        }]);
+        assert_eq!(
+            cut["sessions"],
+            json!([{"id": "d", "title": "web", "interrupted": true}])
+        );
+        let ordinary = sessions(&[SessionInfo::named("e", "web")]);
+        assert_eq!(ordinary["sessions"], json!([{"id": "e", "title": "web"}]));
+        // An entry from a server that doesn't say it was cut is not cut.
+        let quiet = json!({"type": "sessions", "sessions": [{"id": "f", "title": "web"}]});
+        assert_eq!(parse_sessions(&quiet), [SessionInfo::named("f", "web")]);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},
             {"id": 3, "title": "no text id"},

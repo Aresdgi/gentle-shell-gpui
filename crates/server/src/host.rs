@@ -656,6 +656,12 @@ struct Session {
     session_file: Option<String>,
     /// Brought back after a restart, and no run since.
     restored: bool,
+    /// It came back with a turn to resume: one was running when it was last
+    /// saved (a stop, a crash or a reboot cut it), or one an earlier save cut
+    /// and nobody has resumed since. An app shows it as a notice that offers
+    /// to resume it; a new turn here answers it ([`Self::agent_running`] says
+    /// whether one runs now).
+    interrupted: bool,
 }
 
 impl Session {
@@ -746,6 +752,7 @@ struct Start {
     launch: Option<Launch>,
     resume: Option<String>,
     restored: bool,
+    interrupted: bool,
 }
 
 struct Attachment {
@@ -828,6 +835,7 @@ impl State {
                 since: Some(s.since),
                 error: s.ended.clone(),
                 restored: s.restored,
+                interrupted: s.interrupted,
                 closed: s.closed.is_some(),
             })
             .collect();
@@ -919,6 +927,9 @@ impl State {
                 cwd: s.cwd.display().to_string(),
                 session_file: s.session_file.clone(),
                 launch: s.launch.clone(),
+                // A turn running now, or one this server brought back and
+                // nobody resumed: either way there is a turn to resume.
+                interrupted: s.agent_running || s.interrupted,
             })
             .collect();
         if let Err(error) = saved::write(path, &list) {
@@ -962,6 +973,7 @@ impl Server {
                     launch: entry.launch,
                     resume,
                     restored: true,
+                    interrupted: entry.interrupted,
                 })
             } else {
                 Err(format!("its folder {} is gone", entry.cwd))
@@ -2199,6 +2211,7 @@ impl Server {
         records: &async_channel::Receiver<Value>,
     ) {
         while let Ok(record) = records.recv_blocking() {
+            let mut turn = false;
             {
                 let mut state = self.state.lock().unwrap();
                 if state.live(id, generation).is_none() {
@@ -2210,13 +2223,28 @@ impl Server {
                 let answer = record["id"].as_str().unwrap_or_default();
                 if let Some(session) = state.live(id, generation) {
                     match record["type"].as_str() {
-                        Some("agent_start") => session.agent_running = true,
-                        Some("agent_settled") => session.agent_running = false,
+                        Some("agent_start") => {
+                            // Saved as it starts: a crash, a power loss or a
+                            // stop from here on finds the turn running.
+                            session.agent_running = true;
+                            session.interrupted = false;
+                            turn = true;
+                        }
+                        Some("agent_settled") => {
+                            session.agent_running = false;
+                            turn = true;
+                        }
                         Some("response") => {
                             session.unanswered.remove(answer);
                         }
                         _ => {}
                     }
+                }
+                // The turn a session was saved with, right when it starts and
+                // when it ends: what a server that never gets to save at the
+                // end leaves behind.
+                if turn {
+                    state.persist(&self.saved_path());
                 }
             }
             self.apply_retire();
@@ -2258,6 +2286,7 @@ impl Server {
             launch,
             resume,
             restored: false,
+            interrupted: false,
         })?;
         Ok(id)
     }
@@ -2333,6 +2362,7 @@ impl Server {
                 since: now_ms(),
                 session_file: start.resume,
                 restored: start.restored,
+                interrupted: start.interrupted,
             });
             state.persist(&self.saved_path());
             state.announce();
@@ -2645,11 +2675,11 @@ impl Server {
     /// requests whose answers make the snapshot, before any record goes.
     fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        let process = match state.session(&session) {
+        let (process, interrupted) = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
             Some(found) => match &found.ended {
                 Some(why) => return Err(format!("that session's agent stopped: {why}")),
-                None => found.process.clone(),
+                None => (found.process.clone(), found.interrupted),
             },
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
@@ -2668,6 +2698,7 @@ impl Server {
         let gate = Gate::default();
         let forwarder = Forwarder {
             session: session.clone(),
+            interrupted,
             tag: serial,
             connection: client.connection.clone(),
             records: records.clone(),
@@ -2780,6 +2811,9 @@ fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<
 /// Moves one session's records to one client, on a thread of its own.
 struct Forwarder {
     session: String,
+    /// The session's turn was cut and nobody has resumed it: its snapshot
+    /// says so, so the tab offers to.
+    interrupted: bool,
     /// The attachment's number: its Desktop requests' tag.
     tag: u64,
     connection: Arc<Connection>,
@@ -2828,12 +2862,21 @@ impl Forwarder {
                 }
                 None if record["type"] != "response" => {}
                 Some(conversation) if answers(state) => {
-                    let snapshot = wire::snapshot(
-                        &self.session,
-                        conversation.clone(),
-                        record["data"].clone(),
-                        questions,
-                    );
+                    let snapshot = if self.interrupted {
+                        wire::interrupted_snapshot(
+                            &self.session,
+                            conversation.clone(),
+                            record["data"].clone(),
+                            questions,
+                        )
+                    } else {
+                        wire::snapshot(
+                            &self.session,
+                            conversation.clone(),
+                            record["data"].clone(),
+                            questions,
+                        )
+                    };
                     self.send(&snapshot)?;
                     for record in held {
                         self.forward(record)?;
@@ -2956,6 +2999,7 @@ mod tests {
             since: now_ms(),
             session_file: None,
             restored: false,
+            interrupted: false,
         });
         (process, incoming)
     }

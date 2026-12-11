@@ -17,8 +17,8 @@ use super::relay as wire;
 use crate::{Incoming, Record, Response, UiAnswer, parse_record};
 
 /// The host's snapshot of the session: `messages` and `state` as
-/// `get_messages` and `get_state` give them. Its open questions follow as
-/// UI requests.
+/// `get_messages` and `get_state` give them, and `interrupted` while a turn it
+/// cut has not been resumed. Its open questions follow as UI requests.
 pub const SNAPSHOT: &str = "remote_snapshot";
 /// The question `id` was answered, from anywhere, or ended unanswered.
 pub const RESOLVED: &str = "remote_resolved";
@@ -139,7 +139,8 @@ impl RemoteSession {
                 self.emit(
                     &mut link,
                     Incoming::Event(json!({"type": SNAPSHOT,
-                        "messages": message["messages"], "state": message["state"]})),
+                        "messages": message["messages"], "state": message["state"],
+                        "interrupted": message["interrupted"] == true})),
                 );
                 for question in message["questions"].as_array().into_iter().flatten() {
                     if !link.following {

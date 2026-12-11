@@ -5674,3 +5674,197 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
     assert_eq!(calls(), before, "the hub reached the machine again");
 }
+
+/// Wait until `sessions.json` reads `done` of what the server saves: what it
+/// wrote when a turn began or ended, before the server could be cut.
+fn saved_until(scratch: &Scratch, what: &str, done: impl Fn(&str) -> bool) -> String {
+    let path = scratch.0.join("state/sessions.json");
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if done(&text) {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "sessions.json never said {what}: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The session whose last turn was cut comes back saying so: same id, its
+/// conversation marked `interrupted` in the list and in the snapshot, until a
+/// turn runs again.
+#[test]
+fn a_turn_cut_by_a_stop_comes_back_marked_interrupted() {
+    let scratch = Scratch::new("cut");
+    let (client, session) = attached(&scratch);
+    client
+        .send(&relay::request(&session, "1", json!({"type": "run"})))
+        .unwrap();
+    listed_now(&client, "working");
+    // The server saved the turn as running while it ran, so a stop that cuts
+    // it leaves that behind.
+    saved_until(&scratch, "a turn running", |text| {
+        text.contains("\"interrupted\":true")
+    });
+    client.send(&json!({"type": "stop_server"})).unwrap();
+    until_closed(&client, Duration::from_secs(20));
+    server_is_gone(&scratch);
+
+    let again = scratch.client();
+    again.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&again, "sessions");
+    assert_eq!(listed["sessions"][0]["id"], session.as_str(), "{listed}");
+    assert_eq!(listed["sessions"][0]["interrupted"], true, "{listed}");
+    again.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&again, "snapshot");
+    assert_eq!(snapshot["interrupted"], json!(true), "{snapshot}");
+    // Its conversation is back, as every restored one.
+    assert!(
+        snapshot["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|content| content.starts_with("resumed ")),
+        "{snapshot}"
+    );
+
+    // A turn that runs answers it: the list says nothing was cut, and once
+    // it ends the saved state doesn't either.
+    again
+        .send(&relay::request(&session, "2", json!({"type": "run"})))
+        .unwrap();
+    let listed = listed_now(&again, "working");
+    assert!(listed.get("interrupted").is_none(), "{listed}");
+    again
+        .send(&relay::request(&session, "3", json!({"type": "settle"})))
+        .unwrap();
+    next(&again, "response");
+    listed_now(&again, "idle");
+    saved_until(&scratch, "nothing cut", |text| {
+        !text.contains("\"interrupted\"")
+    });
+}
+
+/// One that had nothing running when the server stopped comes back without
+/// the mark.
+#[test]
+fn a_session_idle_when_the_server_stopped_comes_back_without_the_mark() {
+    let scratch = Scratch::new("idlemark");
+    let (client, session) = attached(&scratch);
+    for (id, command) in [
+        ("1", json!({"type": "run"})),
+        ("2", json!({"type": "settle"})),
+    ] {
+        client.send(&relay::request(&session, id, command)).unwrap();
+        next(&client, "response");
+    }
+    listed_now(&client, "idle");
+    saved_until(&scratch, "nothing cut", |text| {
+        !text.contains("\"interrupted\"")
+    });
+    client.send(&json!({"type": "stop_server"})).unwrap();
+    until_closed(&client, Duration::from_secs(20));
+    server_is_gone(&scratch);
+
+    let again = scratch.client();
+    again.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&again, "sessions");
+    assert_eq!(listed["sessions"][0]["id"], session.as_str(), "{listed}");
+    assert!(
+        listed["sessions"][0].get("interrupted").is_none(),
+        "{listed}"
+    );
+    again.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&again, "snapshot");
+    assert!(snapshot.get("interrupted").is_none(), "{snapshot}");
+}
+
+/// A `sessions.json` from a server that didn't know the field loads as it
+/// did: its sessions come back, unmarked, and the file it writes again stays
+/// one that server could read.
+#[test]
+fn a_sessions_file_from_before_the_field_restores_its_sessions() {
+    let scratch = Scratch::new("oldfile");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("sessions.json"),
+        format!(
+            "[{{\"id\":\"old1\",\"title\":\"project\",\"cwd\":\"{}\",\"sessionFile\":null,\"launch\":null}}]",
+            project.display()
+        ),
+    )
+    .unwrap();
+
+    let client = scratch.client();
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions");
+    assert_eq!(listed["sessions"][0]["id"], "old1", "{listed}");
+    assert!(
+        listed["sessions"][0].get("interrupted").is_none(),
+        "{listed}"
+    );
+    client.send(&relay::attach("old1")).unwrap();
+    let snapshot = next(&client, "snapshot");
+    assert!(snapshot.get("interrupted").is_none(), "{snapshot}");
+    assert_eq!(snapshot["messages"][0]["content"], "hello", "{snapshot}");
+    // What it saves now is still that shape: an older server reads it.
+    let saved = saved_until(&scratch, "the restored session", |text| {
+        text.contains("\"old1\"")
+    });
+    assert!(!saved.contains("\"interrupted\""), "{saved}");
+}
+
+/// A server killed mid-turn (SIGKILL: no chance to save anything at the end)
+/// leaves the turn marked; the next one brings the session back interrupted.
+#[test]
+fn a_turn_cut_by_a_crash_comes_back_marked_interrupted() {
+    let scratch = Scratch::new("crashmark");
+    // The server as this test's own child, so it can be killed outright.
+    let mut server = scratch
+        .command("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    serving(&scratch);
+    let (client, session) = attached(&scratch);
+    client
+        .send(&relay::request(&session, "1", json!({"type": "run"})))
+        .unwrap();
+    listed_now(&client, "working");
+    saved_until(&scratch, "a turn running", |text| {
+        text.contains("\"interrupted\":true")
+    });
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+    server_is_gone(&scratch);
+
+    let again = scratch.client();
+    again.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&again, "sessions");
+    assert_eq!(listed["sessions"][0]["id"], session.as_str(), "{listed}");
+    assert_eq!(listed["sessions"][0]["interrupted"], true, "{listed}");
+    again.send(&relay::attach(&session)).unwrap();
+    assert_eq!(next(&again, "snapshot")["interrupted"], json!(true));
+}
+
+/// Wait until the server of `scratch` serves: `status` says so.
+fn serving(scratch: &Scratch) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = scratch.command("status").output().unwrap();
+        if String::from_utf8_lossy(&status.stdout).starts_with("running") {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the server never served: {status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
