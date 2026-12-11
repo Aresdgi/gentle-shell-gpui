@@ -415,6 +415,7 @@ impl Render for Workspace {
                 crate::features::browser::reclaim_keyboard(window)
             })
             .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_restart_to_update))
             .on_action(cx.listener(Self::on_open_remote_session))
             .on_action(cx.listener(Self::on_browse_machine))
             .on_action(cx.listener(Self::on_show_in_pane))

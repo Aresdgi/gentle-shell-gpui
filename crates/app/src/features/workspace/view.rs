@@ -1741,7 +1741,7 @@ pub(super) mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_shell_output(marker: &str, expected: &str) {
+    pub(in crate::features::workspace) fn wait_for_shell_output(marker: &str, expected: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let actual = std::fs::read_to_string(std::env::temp_dir().join(marker));

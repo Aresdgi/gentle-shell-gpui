@@ -157,7 +157,8 @@ actions!(
         SplitLeft,
         SplitUp,
         TogglePaneMode,
-        ExitPaneMode
+        ExitPaneMode,
+        RestartToUpdate
     ]
 );
 

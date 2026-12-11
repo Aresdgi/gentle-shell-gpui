@@ -465,10 +465,21 @@ pub fn skip(cx: &mut App) {
 /// workspace's `on_app_quit` hook. Quit directly: `App::dispatch_action`
 /// routes through the active window, and from a click handler that window
 /// is already being updated, so the action would be dropped.
+///
+/// The workspace asks first when a restart would stop work
+/// ([`crate::features::workspace::Workspace::request_restart`]): this only
+/// runs once the person agreed, or when nothing would be lost.
 pub fn restart(cx: &mut App) {
     let Status::Ready { release, relaunch } = status(cx).clone() else {
         return;
     };
+    // A test counts the request: it starts no relaunch helper and quits no
+    // process (see `installed_for_test`).
+    #[cfg(test)]
+    if let Some(counted) = cx.try_global::<CountedRestarts>() {
+        counted.0.set(counted.0.get() + 1);
+        return;
+    }
     match spawn_relaunch(&relaunch) {
         Ok(()) => cx.quit(),
         Err(e) => set_status(
@@ -484,6 +495,34 @@ pub fn restart(cx: &mut App) {
             cx,
         ),
     }
+}
+
+/// How many restarts a test's "Restart now" asked for.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct CountedRestarts(pub(crate) std::rc::Rc<std::cell::Cell<usize>>);
+
+#[cfg(test)]
+impl Global for CountedRestarts {}
+
+/// A test's stand-in for an installed update: Configuration's "Restart now"
+/// finds a [`Status::Ready`] that points nowhere, and [`restart`] counts the
+/// requests instead of starting the relaunch helper and quitting the test
+/// process. Answers how many times it was asked.
+#[cfg(test)]
+pub(crate) fn installed_for_test(cx: &mut App) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let counted = std::rc::Rc::new(std::cell::Cell::new(0));
+    // A check already on its way would answer over this: it stops here.
+    cx.global_mut::<AppUpdate>()._job = Task::ready(());
+    cx.set_global(CountedRestarts(counted.clone()));
+    set_status(
+        Status::Ready {
+            release: test_support::release("9.9.9"),
+            relaunch: PathBuf::from("the-installed-update"),
+        },
+        cx,
+    );
+    counted
 }
 
 /// Scratch directories, releases and bundles shared by the children's tests.

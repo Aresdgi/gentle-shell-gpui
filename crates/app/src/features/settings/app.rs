@@ -333,7 +333,14 @@ pub(super) fn app_section(cx: &App) -> Div {
                         .small()
                         .icon(Icon::new(IconName::RotateCw))
                         .label(language::text(cx, "settings.updates.app.restart_now"))
-                        .on_click(|_, _, cx| app_update::restart(cx)),
+                        // The window asks first when a restart would stop
+                        // something; nothing to stop restarts at once.
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(crate::features::workspace::RestartToUpdate),
+                                cx,
+                            )
+                        }),
                 ),
             )
             .into_any_element(),
