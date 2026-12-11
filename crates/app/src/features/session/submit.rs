@@ -47,7 +47,23 @@ fn no_arguments(name: &str, cx: &App) -> String {
     )
 }
 
+/// What Resume sends a turn its server cut. Pi has no command to continue a
+/// turn (`docs/integrations.md`, Commands the app sends), so it is a prompt
+/// like any other: the agent picks up from what its conversation says.
+const CONTINUE: &str = "Continue.";
+
 impl SessionView {
+    /// The turn a server cut, continued: one continuation, once. There is
+    /// nothing to send while the notice isn't showing, so a second press
+    /// finds nothing to do.
+    pub(super) fn resume_interrupted(&mut self, cx: &mut Context<Self>) {
+        if !self.interrupted.showing() {
+            return;
+        }
+        self.interrupted.answered();
+        self.send_prompt(CONTINUE.into(), cx);
+    }
+
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
     /// thread), then the backend.

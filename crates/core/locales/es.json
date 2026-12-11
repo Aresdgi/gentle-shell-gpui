@@ -985,6 +985,8 @@
   "session.view.try_again": "Reintentar",
   "session.view.unknown": "desconocido",
   "session.view.working": "Trabajando…",
+  "session.interrupted.body": "Este turno se interrumpió cuando se detuvo el servidor.",
+  "session.interrupted.resume": "Reanudar",
   "session.dialogs.cancel": "Cancelar",
   "session.dialogs.choose": "Elegir",
   "session.dialogs.current": "actual:",

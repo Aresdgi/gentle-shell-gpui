@@ -981,6 +981,9 @@ impl SessionView {
     /// the events that said so may never have reached the tab.
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         self.reconnecting = false;
+        // A turn its server cut, until someone resumes it: the tab says so
+        // instead of going on by itself.
+        self.interrupted.marked(snapshot["interrupted"] == true);
         let all = snapshot["messages"].as_array();
         let messages = all.filter(|messages| !messages.is_empty());
         let session = &snapshot["state"]["sessionId"];
@@ -1517,6 +1520,9 @@ impl SessionView {
         steer: bool,
         cx: &mut Context<Self>,
     ) {
+        // Sending anything answers a turn the server cut: this is what goes
+        // on with it.
+        self.interrupted.answered();
         let command = attachments::prompt_command(&text, &images, steer);
         for image in &images {
             self.image_cache.insert(image);

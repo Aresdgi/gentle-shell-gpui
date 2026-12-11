@@ -985,6 +985,8 @@
   "session.view.try_again": "Try again",
   "session.view.unknown": "unknown",
   "session.view.working": "Working…",
+  "session.interrupted.body": "This turn was interrupted when the server stopped.",
+  "session.interrupted.resume": "Resume",
   "session.dialogs.cancel": "Cancel",
   "session.dialogs.choose": "Choose",
   "session.dialogs.current": "current:",

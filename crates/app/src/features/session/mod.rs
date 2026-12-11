@@ -216,6 +216,9 @@ pub struct SessionView {
     /// settled (all but the last, which may have been mid-turn), and a hash
     /// of its session id and them (`rpc::conversation_key`).
     remote_shown: Option<(usize, u64)>,
+    /// A turn its server cut: the notice over the composer, with Resume,
+    /// until this tab or another client answers it.
+    interrupted: gentle_core::interrupted::Interrupted,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -576,6 +579,7 @@ impl SessionView {
             _title_task: Task::ready(()),
             active_shell: None,
             credentials_reload: None,
+            interrupted: Default::default(),
             banner: crate::shared::banner::read_config(&pi_rpc::resolve_homes().config),
             banner_reveal: 0.0,
             _banner_anim: Task::ready(()),

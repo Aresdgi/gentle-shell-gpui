@@ -1,6 +1,7 @@
 //! A tab of another machine and `/resume`: that machine's past
 //! conversations, listed and resumed by its Gentle Shell over the relay, in
-//! the same tab, and never this computer's session files.
+//! the same tab, and never this computer's session files. Also the turn a
+//! server cut, which comes back as a notice with «Resume».
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use pi_rpc::Incoming;
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::relay;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
+use super::{click, drawn, press_enter, type_text};
 use crate::features::session::ReadSupport;
 use crate::features::sessions::{Scope, SessionsEvent, SessionsView};
 
@@ -389,4 +391,111 @@ fn resume_on_a_remote_session_that_ended_names_the_machine(cx: &mut TestAppConte
 fn resume_on_a_remote_tab_still_connecting_names_the_machine(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
     names_the_machine(&view, cx);
+}
+
+/// The snapshot of a session whose last turn the server cut: its
+/// conversation is there and nothing runs.
+fn interrupted_snapshot() -> Value {
+    let mut snapshot = relay::snapshot(
+        "7",
+        json!([{"role": "user", "content": "hello"}]),
+        json!({"isStreaming": false}),
+        Vec::new(),
+    );
+    snapshot["interrupted"] = json!(true);
+    snapshot
+}
+
+/// [`studio`], its attach answering [`interrupted_snapshot`].
+fn cut_studio(message: &Value) -> Vec<Value> {
+    match message["type"].as_str() {
+        Some("attach") => vec![interrupted_snapshot()],
+        _ => studio(message),
+    }
+}
+
+/// The prompts the tab sent [`MACHINE`], as their messages.
+fn prompts(played: &Played) -> Vec<Value> {
+    played
+        .sent
+        .iter()
+        .filter(|message| message["type"] == "request" && message["command"]["type"] == "prompt")
+        .map(|message| message["command"]["message"].clone())
+        .collect()
+}
+
+/// A turn the server cut comes back as a notice with «Resume»: nothing goes
+/// on by itself, and the click sends the continuation once, after which
+/// there is nothing left to click.
+#[gpui::test]
+fn an_interrupted_turn_waits_for_resume_and_sends_one_continuation(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &cut_studio, |cx| drawn(cx, "interrupted-notice"));
+    assert_eq!(
+        prompts(&played),
+        Vec::<Value>::new(),
+        "nothing ran by itself"
+    );
+
+    let button = cx
+        .debug_bounds("resume-interrupted")
+        .expect("the notice's button")
+        .center();
+    click(cx, "resume-interrupted");
+    let sent = Rc::new(std::cell::Cell::new(0));
+    let counting = sent.clone();
+    let answer = move |message: &Value| {
+        if message["type"] == "request" && message["command"]["type"] == "prompt" {
+            counting.set(counting.get() + 1);
+        }
+        cut_studio(message)
+    };
+    played.play(&view, cx, &answer, |_| sent.get() > 0);
+    assert_eq!(prompts(&played), [json!("Continue.")]);
+    assert!(
+        !drawn(cx, "interrupted-notice"),
+        "the notice goes with the resume"
+    );
+
+    // Pressing where the button was sends nothing more: it is gone.
+    cx.simulate_click(button, Modifiers::none());
+    played.play(&view, cx, &answer, |cx| !drawn(cx, "interrupted-notice"));
+    assert_eq!(prompts(&played), [json!("Continue.")], "sent once");
+    assert_eq!(sent.get(), 1);
+}
+
+/// Sending anything else in a session whose turn was cut answers it the same
+/// way: the notice goes with the message, and that is what reaches the host.
+#[gpui::test]
+fn sending_something_else_clears_the_interrupted_notice(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &cut_studio, |cx| drawn(cx, "interrupted-notice"));
+
+    type_text(&view, cx, "keep going from the tests");
+    press_enter(&view, cx);
+    played.play(&view, cx, &cut_studio, |cx| {
+        !drawn(cx, "interrupted-notice")
+    });
+    assert_eq!(prompts(&played), [json!("keep going from the tests")]);
+    assert!(!drawn(cx, "interrupted-notice"));
+}
+
+/// A turn another client started is the answer too: the notice belongs to
+/// the session, so it goes for every tab following it.
+#[gpui::test]
+fn a_turn_started_elsewhere_clears_the_interrupted_notice(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &cut_studio, |cx| drawn(cx, "interrupted-notice"));
+
+    played
+        .session
+        .deliver(&relay::event("7", json!({"type": "agent_start"})));
+    played.play(&view, cx, &cut_studio, |cx| {
+        !drawn(cx, "interrupted-notice")
+    });
+    assert!(!drawn(cx, "interrupted-notice"));
+    assert_eq!(prompts(&played), Vec::<Value>::new(), "still nothing sent");
 }

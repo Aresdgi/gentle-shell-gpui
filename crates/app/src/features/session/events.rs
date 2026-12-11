@@ -83,6 +83,9 @@ impl SessionView {
             self.answer_finished(ix, cx);
         }
         match event["type"].as_str() {
+            // A turn started, from this tab or another client of the
+            // session: a cut turn is answered, whoever resumed it.
+            Some("agent_start") => self.interrupted.answered(),
             Some("queue_update") => self.activity.queued = queued_count(event),
             Some("compaction_start") => {
                 self.usage.compacting = true;

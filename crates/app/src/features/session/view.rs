@@ -1084,6 +1084,48 @@ impl SessionView {
             })
     }
 
+    /// The turn a server cut: a strip over the composer that says so and
+    /// offers Resume, until the tab or another client answers it. Nothing
+    /// goes on by itself.
+    fn render_interrupted(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.interrupted.showing() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .debug_selector(|| "interrupted-notice".into())
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(ui::well())
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .small()
+                        .text_color(ui::warning()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(rems(12. / 16.))
+                        .text_color(ui::muted())
+                        .child(language::text(cx, "session.interrupted.body")),
+                )
+                .child(
+                    ActionButton::new("resume-interrupted")
+                        .secondary()
+                        .small()
+                        .debug_selector(|| "resume-interrupted".into())
+                        .icon(Icon::new(IconName::Play))
+                        .label(language::text(cx, "session.interrupted.resume"))
+                        .on_click(cx.listener(|this, _, _, cx| this.resume_interrupted(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A backend that couldn't start is tried again; one that stopped is
         // restarted on the tab's conversation.
@@ -2754,6 +2796,7 @@ impl Render for SessionView {
                                     d.children(self.render_todo_board(rem_size, cx))
                                 })
                                 .children(self.render_path_menu(cx))
+                                .children(self.render_interrupted(cx))
                                 .child(composer),
                         ),
                 )

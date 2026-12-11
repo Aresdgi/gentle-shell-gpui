@@ -38,6 +38,7 @@ pub mod ides;
 pub mod image_viewer;
 pub mod input_style;
 pub mod interface_size;
+pub mod interrupted;
 pub mod keymap;
 pub mod list_nav;
 pub mod locale;
