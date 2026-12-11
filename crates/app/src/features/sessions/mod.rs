@@ -47,6 +47,14 @@ mod summary;
 mod tests;
 mod view;
 
+/// What the session file at `path` is called, read from the file alone:
+/// its name, else its first prompt. `None` when it has neither or can't be
+/// read.
+pub fn file_title(path: &Path) -> Option<String> {
+    let summary = summary::cached_summary(path)?;
+    (summary.name.is_some() || summary.first_message.is_some()).then(|| summary.title())
+}
+
 /// The conversation the session file at `path` resumes to, read from the
 /// file alone ([`gentle_core::sessions::branch`]), for a restored tab to
 /// show while its backend starts. `None` for a missing or unreadable file,

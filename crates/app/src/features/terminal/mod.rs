@@ -60,6 +60,10 @@ pub enum TerminalEvent {
     Exited,
     /// Ctrl+C twice at an idle prompt: close the pane like ⌘W would.
     CloseRequested,
+    /// This computer's shell wrote ([`TerminalView::shell_cwd`] may have
+    /// changed: a `cd` prints its prompt), at most once every
+    /// [`SHELL_WROTE_EVERY`]; a write within it is told when it is up.
+    ShellWrote,
 }
 
 /// Forwards PTY/terminal events from the I/O thread to the view.
@@ -137,10 +141,24 @@ impl Geometry {
     }
 }
 
+/// The program and arguments a PTY of this computer runs when no backend
+/// runs its shell: [`login_shell`], or a test's shell.
+type LocalShell = fn() -> (String, Vec<String>);
+
+// Tests: how many times this thread read a shell's folder from the system.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHELL_CWD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum Launch {
-    Pty(PathBuf, Option<Vec<String>>),
+    Pty(PathBuf, Option<Vec<String>>, LocalShell),
     Relay(RemoteShell),
 }
+
+/// At most how often a shell of this computer that keeps writing tells
+/// its pane so ([`TerminalEvent::ShellWrote`]).
+const SHELL_WROTE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct RemoteShell {
     machine: String,
@@ -157,6 +175,17 @@ pub struct TerminalView {
     error: Option<SharedString>,
     focus_handle: FocusHandle,
     cwd: Option<PathBuf>,
+    /// The process of this computer's login shell (on Linux and macOS),
+    /// whose folder [`Self::shell_cwd`] reads; `None` for a backend's or
+    /// another machine's shell, a PTY that didn't start, and on Windows.
+    shell: Option<u32>,
+    /// Its folder as last read ([`Self::shell_cwd`]).
+    shell_folder: Option<PathBuf>,
+    _focused: Subscription,
+    /// When [`TerminalEvent::ShellWrote`] was last told, and whether a
+    /// write waits to be told once [`SHELL_WROTE_EVERY`] is up.
+    shell_told: Option<Instant>,
+    shell_due: bool,
     osc_title: Option<String>,
     exited: bool,
     geometry: Rc<RefCell<Geometry>>,
@@ -175,6 +204,8 @@ pub struct TerminalView {
     double_interrupt: DoubleInterrupt,
     /// Counts the close hints shown, so each one runs its own fade.
     close_hints: u64,
+    /// The shell's output repaints at most ~30 times a second.
+    stream_pace: ui::StreamPace,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -219,15 +250,17 @@ fn login_shell() -> (String, Vec<String>) {
 }
 
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
-/// idle, for the local login shell only: a backend's shell (`wsl.exe`,
-/// `ssh`) runs its jobs where this machine can't see them.
+/// idle, and its process (Linux and macOS), for the local login shell only:
+/// a backend's shell (`wsl.exe`, `ssh`) runs its jobs, in its folders,
+/// where this machine can't see them.
 fn spawn_pty(
     cwd: &Path,
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
     size: WindowSize,
     backend: Option<Vec<String>>,
-) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>)> {
+    local_shell: LocalShell,
+) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>, Option<u32>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
@@ -238,7 +271,7 @@ fn spawn_pty(
             None,
         ),
         None => {
-            let (program, args) = login_shell();
+            let (program, args) = local_shell();
             let working_directory = if cwd.is_dir() {
                 cwd.to_path_buf()
             } else {
@@ -283,11 +316,15 @@ fn spawn_pty(
         options.escape_args = true;
     }
     let pty = tty::new(&options, size, 0)?;
+    #[cfg(unix)]
+    let shell = local.as_ref().map(|_| pty.child().id());
+    #[cfg(not(unix))]
+    let shell = None;
     let shell_idle = local.and_then(|program| ShellIdle::new(&pty, &program));
     let event_loop = EventLoop::new(term, listener, pty, true, false)?;
     let sender = event_loop.channel();
     event_loop.spawn();
-    Ok((sender, shell_idle))
+    Ok((sender, shell_idle, shell))
 }
 
 fn mono_font() -> Font {
@@ -304,13 +341,25 @@ pub(crate) fn bind_keys(cx: &mut App) {
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
-        Self::build(Launch::Pty(cwd, backend), window, cx)
+        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
     }
 
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(Launch::Pty(cwd, None), window, cx)
+        Self::build(Launch::Pty(cwd, None, login_shell), window, cx)
+    }
+
+    /// A shell of this computer in `cwd` that runs `shell` instead of the
+    /// user's login shell.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_shell(
+        cwd: PathBuf,
+        shell: LocalShell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(Launch::Pty(cwd, None, shell), window, cx)
     }
 
     pub(crate) fn new_remote(
@@ -355,15 +404,18 @@ impl TerminalView {
             cell: metrics.size,
             dims,
         };
-        let (cwd, relay, pty, shell_idle, error) = match launch {
-            Launch::Pty(cwd, backend) => match spawn_pty(
+        let (cwd, relay, pty, shell_idle, error, shell) = match launch {
+            Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
                 &cwd,
                 term.clone(),
                 listener,
                 geometry.window_size(),
                 backend,
+                local_shell,
             ) {
-                Ok((sender, shell_idle)) => (Some(cwd), None, Some(sender), shell_idle, None),
+                Ok((sender, shell_idle, shell)) => {
+                    (Some(cwd), None, Some(sender), shell_idle, None, shell)
+                }
                 Err(err) => (
                     Some(cwd),
                     None,
@@ -373,11 +425,12 @@ impl TerminalView {
                         "{} {err}",
                         language::text(cx, "terminal.error.start.prefix")
                     ))),
+                    None,
                 ),
             },
             Launch::Relay(relay) => {
                 Self::read_relay(relay.connection.as_ref().unwrap().incoming(), cx);
-                (None, Some(relay), None, None, None)
+                (None, Some(relay), None, None, None, None)
             }
         };
 
@@ -388,10 +441,17 @@ impl TerminalView {
                     batch.push(event);
                 }
                 let alive = this.update(cx, |this, cx| {
+                    // Output alone repaints at the stream's pace; anything
+                    // else (an exit, a title) at once.
+                    let output = batch.iter().all(|e| matches!(e, TermEvent::Wakeup));
                     for event in batch {
                         this.on_term_event(event, cx);
                     }
-                    cx.notify();
+                    if output {
+                        ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -400,13 +460,19 @@ impl TerminalView {
         })
         .detach();
 
+        let focus_handle = cx.focus_handle();
         Self {
             term,
             pty,
             relay,
             error,
-            focus_handle: cx.focus_handle(),
+            _focused: cx.on_focus(&focus_handle, window, |this, _, cx| this.on_focused(cx)),
+            focus_handle,
             cwd,
+            shell,
+            shell_folder: None,
+            shell_told: None,
+            shell_due: false,
             osc_title: None,
             exited: false,
             geometry: Rc::new(RefCell::new(geometry)),
@@ -417,6 +483,7 @@ impl TerminalView {
             shell_idle,
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
+            stream_pace: Default::default(),
         }
     }
 
@@ -466,6 +533,9 @@ impl TerminalView {
                     match record {
                         Ok(Some(TerminalRecord::Output(bytes))) => {
                             parser.advance(&mut *this.term.lock(), &bytes);
+                            remote::shell_wrote(&relay.machine, cx);
+                            ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
+                            return true;
                         }
                         Ok(Some(TerminalRecord::Ended)) => {
                             relay.connection = None;
@@ -587,6 +657,71 @@ impl TerminalView {
 
     pub(crate) fn has_pty(&self) -> bool {
         self.pty.is_some()
+    }
+
+    /// The folder this computer's login shell worked in when last read
+    /// (after it wrote, or when the pane gained focus: never on a draw);
+    /// `None` when that can't be told ([`Self::shell`]), before the first
+    /// read, or once it has exited.
+    pub(crate) fn shell_cwd(&self) -> Option<PathBuf> {
+        self.shell_folder.clone().filter(|_| !self.exited)
+    }
+
+    /// Read the shell's folder from its process ([`Self::shell_cwd`]);
+    /// whether it changed.
+    fn read_shell_cwd(&mut self) -> bool {
+        let Some(pid) = self.shell.filter(|_| !self.exited) else {
+            return false;
+        };
+        #[cfg(test)]
+        SHELL_CWD_READS.with(|reads| reads.set(reads.get() + 1));
+        let folder = pi_rpc::process_cwd(pid);
+        let changed = folder.is_some() && folder != self.shell_folder;
+        if changed {
+            self.shell_folder = folder;
+        }
+        changed
+    }
+
+    /// The pane gained focus: this computer's shell's folder is read
+    /// again (the docked panels redraw when it moved); another machine's
+    /// shell has that machine asked again at its quickest
+    /// ([`remote::shell_focused`]).
+    fn on_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(relay) = &self.relay {
+            remote::shell_focused(&relay.machine, cx);
+        } else if self.read_shell_cwd() {
+            cx.notify();
+        }
+    }
+
+    /// This computer's shell wrote: tell [`TerminalEvent::ShellWrote`] now,
+    /// or, within [`SHELL_WROTE_EVERY`] of the last time, once it is up (on
+    /// the app's clock), so its last `cd` is told; nothing while it writes
+    /// nothing.
+    fn tell_shell_wrote(&mut self, cx: &mut Context<Self>) {
+        if self.shell.is_none() || self.shell_due {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let wait = self.shell_told.map_or(std::time::Duration::ZERO, |told| {
+            SHELL_WROTE_EVERY.saturating_sub(now.saturating_duration_since(told))
+        });
+        if wait.is_zero() {
+            self.shell_told = Some(now);
+            self.read_shell_cwd();
+            cx.emit(TerminalEvent::ShellWrote);
+            return;
+        }
+        self.shell_due = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.shell_due = false;
+                this.tell_shell_wrote(cx);
+            });
+        })
+        .detach();
     }
 
     /// Whether a command runs at the shell's prompt, which closing the
@@ -747,10 +882,8 @@ impl TerminalView {
                     cx.emit(TerminalEvent::Exited);
                 }
             }
-            TermEvent::Wakeup
-            | TermEvent::Bell
-            | TermEvent::MouseCursorDirty
-            | TermEvent::CursorBlinkingChange => {}
+            TermEvent::Wakeup => self.tell_shell_wrote(cx),
+            TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
     }
 
@@ -1200,19 +1333,22 @@ impl Batch {
                 strike: false,
                 ..style.clone()
             };
-            self.push_run(&" ".repeat(self.pending_spaces), &plain);
+            self.text
+                .extend(std::iter::repeat_n(' ', self.pending_spaces));
+            self.push_run(self.pending_spaces, &plain);
             self.next_col += self.pending_spaces;
             self.pending_spaces = 0;
         }
-        self.push_run(text, style);
+        self.text.push_str(text);
+        self.push_run(text.len(), style);
         self.next_col += width;
     }
 
-    fn push_run(&mut self, text: &str, style: &RunStyle) {
-        self.text.push_str(text);
+    /// The last `len` bytes of text drawn in `style`.
+    fn push_run(&mut self, len: usize, style: &RunStyle) {
         match self.runs.last_mut() {
-            Some(last) if style.matches(last) => last.len += text.len(),
-            _ => self.runs.push(style.run(text.len())),
+            Some(last) if style.matches(last) => last.len += len,
+            _ => self.runs.push(style.run(len)),
         }
     }
 }
@@ -1226,7 +1362,7 @@ fn build_frame(
     let cell = metrics.size;
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
-    let overrides = content.colors;
+    let mut palette = colors::FrameColors::new(content.colors);
     let selection = content.selection;
     let cursor = content.cursor;
     let cursor_visible = cursor.shape != CursorShape::Hidden;
@@ -1277,12 +1413,8 @@ fn build_frame(
             1
         };
 
-        let mut fg = colors::hsla(colors::foreground(
-            cell_ref.fg,
-            overrides,
-            flags.contains(Flags::DIM),
-        ));
-        let mut bg = colors::background(cell_ref.bg, overrides).map(colors::hsla);
+        let mut fg = palette.foreground(cell_ref.fg, flags.contains(Flags::DIM));
+        let mut bg = palette.background(cell_ref.bg);
         if flags.contains(Flags::INVERSE) {
             let new_bg = fg;
             fg = bg.unwrap_or(cursor_text);
@@ -1340,11 +1472,20 @@ fn build_frame(
             frame.boxes.push((row, col, c, fg));
             continue;
         }
-        let mut text = String::new();
-        text.push(if c == '\0' { ' ' } else { c });
-        if let Some(zerowidth) = cell_ref.zerowidth() {
-            text.extend(zerowidth.iter());
-        }
+        // A cell's text on the stack; only one with combining marks
+        // allocates.
+        let c = if c == '\0' { ' ' } else { c };
+        let mut utf8 = [0u8; 4];
+        let combined: String;
+        let text: &str = match cell_ref.zerowidth() {
+            None => c.encode_utf8(&mut utf8),
+            Some(zerowidth) => {
+                combined = std::iter::once(c)
+                    .chain(zerowidth.iter().copied())
+                    .collect();
+                &combined
+            }
+        };
         let ascii = text.is_ascii() && width == 1;
         let style = RunStyle {
             color: fg,
@@ -1371,7 +1512,7 @@ fn build_frame(
             batch = Some(Batch::new(row, col, ascii));
         }
         if let Some(b) = batch.as_mut() {
-            b.push(&text, &style, width);
+            b.push(text, &style, width);
         }
     }
     flush_bg(&mut frame, bg_run.take());
@@ -1381,32 +1522,44 @@ fn build_frame(
     frame
 }
 
-fn paint_frame(frame: Frame, font_size: Pixels, window: &mut Window, cx: &mut App) {
-    for (bounds, color) in &frame.backgrounds {
-        window.paint_quad(fill(*bounds, *color));
-    }
+fn paint_frame(
+    frame: Frame,
+    bounds: Bounds<Pixels>,
+    font_size: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let cursor_color = ui::petal_active();
-    if let Some(cursor) = frame
-        .cursor
-        .as_ref()
-        .filter(|c| c.focused && c.shape == CursorShape::Block)
-    {
-        window.paint_quad(quad(
-            cursor.bounds,
-            px(2.),
-            cursor_color,
-            px(0.),
-            transparent_black(),
-            BorderStyle::default(),
-        ));
-    }
-    let text_system = window.text_system().clone();
-    for batch in &frame.batches {
-        let origin = frame.batch_origin(batch);
-        let line = text_system.shape_line(batch.text.clone().into(), font_size, &batch.runs, None);
-        let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
-    }
-    paint_boxes(&frame, font_size, window);
+    // One layer for the grid: a screen of text is thousands of glyphs, and
+    // each took its own place in the window's draw order on every frame
+    // the shell wrote. Within it backgrounds still go under the text.
+    window.paint_layer(bounds, |window| {
+        for (bounds, color) in &frame.backgrounds {
+            window.paint_quad(fill(*bounds, *color));
+        }
+        if let Some(cursor) = frame
+            .cursor
+            .as_ref()
+            .filter(|c| c.focused && c.shape == CursorShape::Block)
+        {
+            window.paint_quad(quad(
+                cursor.bounds,
+                px(2.),
+                cursor_color,
+                px(0.),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
+        }
+        let text_system = window.text_system().clone();
+        for batch in &frame.batches {
+            let origin = frame.batch_origin(batch);
+            let line =
+                text_system.shape_line(batch.text.clone().into(), font_size, &batch.runs, None);
+            let _ = line.paint(origin, frame.cell.height, TextAlign::Left, None, window, cx);
+        }
+        paint_boxes(&frame, font_size, window);
+    });
     if let Some(cursor) = frame.cursor {
         let b = cursor.bounds;
         match (cursor.focused, cursor.shape) {
@@ -1538,7 +1691,7 @@ impl Render for TerminalView {
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    paint_frame(frame, font_size, window, cx)
+                    paint_frame(frame, bounds, font_size, window, cx)
                 });
             },
         )
@@ -1643,6 +1796,222 @@ mod tests {
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
     use gpui_kit::{point, px, size};
+
+    /// A window showing the terminal `build` makes, and the number of
+    /// [`super::TerminalEvent::ShellWrote`] it told so far.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn told_view(
+        cx: &mut gpui::TestAppContext,
+        build: impl FnOnce(
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<super::TerminalView>,
+        ) -> super::TerminalView,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        gpui_kit::Subscription,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(build);
+        let mut cx = cx.clone();
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = told.clone();
+        let subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if *event == super::TerminalEvent::ShellWrote {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        (view, cx, told, subscription)
+    }
+
+    /// The PTY says it read output, as for each batch the shell writes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wake(view: &gpui_kit::Entity<super::TerminalView>, cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.on_term_event(alacritty_terminal::event::Event::Wakeup, cx)
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn silent_shell() -> (String, Vec<String>) {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exec sleep 30".to_string()],
+        )
+    }
+
+    /// A shell of this computer that writes is told at once; what it
+    /// writes within the second after is told once, when the second is up
+    /// (on the app's clock); nothing while it writes nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_local_shells_writes_are_told_at_most_once_a_second(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir();
+        let (view, mut cx, told, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(dir, silent_shell, window, cx)
+        });
+        wake(&view, &mut cx);
+        assert_eq!(told.get(), 1, "not told at once");
+        wake(&view, &mut cx);
+        wake(&view, &mut cx);
+        cx.executor().advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 1, "told again within the second");
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 2, "the write within the second was lost");
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 2, "told while it wrote nothing");
+    }
+
+    /// Neither a backend's shell nor another machine's tells it wrote:
+    /// their folders aren't this computer's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn only_a_shell_of_this_computer_tells_it_wrote(cx: &mut gpui::TestAppContext) {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        use pi_rpc::remote::{Connection, Stream};
+
+        let (backend, mut backend_cx, backend_told, _backend) = told_view(cx, |window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (relay, mut relay_cx, relay_told, _relay) = told_view(cx, |window, cx| {
+            let terminal = crate::features::remote::RelayTerminal::for_test(connection, "shell");
+            super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+        });
+        for _ in 0..3 {
+            wake(&backend, &mut backend_cx);
+            wake(&relay, &mut relay_cx);
+        }
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!((backend_told.get(), relay_told.get()), (0, 0));
+    }
+
+    /// A shell of this computer that moved while writing nothing is read
+    /// again when its pane gains focus, not before.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_local_shells_folder_is_read_again_on_focus(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::Focusable as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-focus-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let opened = dir.clone();
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let shell = || {
+                let script = "cd moved && exec sleep 30";
+                ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+            };
+            super::TerminalView::with_shell(opened, shell, window, cx)
+        });
+        let expected = moved.canonicalize().unwrap();
+        let pid = view.read_with(&cx, |view, _| view.shell.unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pi_rpc::process_cwd(pid).as_ref() != Some(&expected) {
+            assert!(Instant::now() < deadline, "the shell never moved");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+        let before = view.read_with(&cx, |view, _| view.shell_cwd());
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let after = view.read_with(&cx, |view, _| view.shell_cwd());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, None, "read before it wrote or was focused");
+        assert_eq!(after, Some(expected));
+    }
+
+    /// The process a PTY of this computer keeps for its shell is the shell
+    /// that reads what is typed: a `cd` typed there moves it. A backend's
+    /// shell keeps none (its folders are the backend's).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_local_ptys_process_is_the_shell_typed_into() {
+        use std::borrow::Cow;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use alacritty_terminal::event::WindowSize;
+        use alacritty_terminal::event_loop::Msg;
+        use alacritty_terminal::sync::FairMutex;
+
+        let dir = std::env::temp_dir().join(format!("gentle-pty-cwd-{}", std::process::id()));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let size = WindowSize {
+            num_lines: 4,
+            num_cols: 20,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let spawn = |backend: Option<Vec<String>>| {
+            let (events, _rx) = async_channel::unbounded();
+            let listener = Listener {
+                events,
+                relay: false,
+            };
+            let dims = TermDims {
+                columns: 20,
+                lines: 4,
+            };
+            let term = Term::new(Config::default(), &dims, listener.clone());
+            let shell = || ("/bin/sh".to_string(), Vec::new());
+            let term = Arc::new(FairMutex::new(term));
+            super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
+        };
+        let (local, _, pid) = spawn(None);
+        let pid = pid.expect("the local shell's process");
+        local
+            .send(Msg::Input(Cow::Borrowed(b"cd moved\n")))
+            .unwrap();
+        let expected = moved.canonicalize().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut found = pi_rpc::process_cwd(pid);
+        while found.as_ref() != Some(&expected) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            found = pi_rpc::process_cwd(pid);
+        }
+        let backend = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+        let (remote, _, none) = spawn(Some(backend));
+        let _ = local.send(Msg::Shutdown);
+        let _ = remote.send(Msg::Shutdown);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(expected));
+        assert_eq!(none, None);
+    }
 
     fn term_with(bytes: &[u8]) -> Term<Listener> {
         let (tx, _rx) = async_channel::unbounded();

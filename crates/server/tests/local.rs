@@ -399,6 +399,29 @@ fn closing_a_terminal_ends_its_background_jobs() {
     );
 }
 
+/// `terminal_list` reports the folder each shell works in now: after a
+/// `cd`, the new one, not the one it opened in (Linux and macOS read it
+/// from the shell's process).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn terminal_list_reports_where_each_shell_is_now() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let (state, client, terminal) = shell_terminal("term-cwd", "/bin/sh");
+    let moved = state.0.join("moved here");
+    std::fs::create_dir(&moved).unwrap();
+    let input = STANDARD.encode("cd 'moved here' && printf 'cd-%s\\n' done\n");
+    client
+        .send(&json!({"type":"terminal_input","id":"i","terminal":terminal,"data":input}))
+        .unwrap();
+    terminal_output_until(&client, &terminal, b"cd-done\r\n");
+    assert_eq!(
+        request(&client, json!({"type":"terminal_list", "id":"list"})),
+        json!({"type":"terminals", "id":"list",
+            "terminals":[{"terminal":terminal, "cwd":moved.canonicalize().unwrap()}]})
+    );
+}
+
 /// Stopping the server ends its terminals' background jobs too, whichever
 /// shell runs them.
 #[cfg(unix)]

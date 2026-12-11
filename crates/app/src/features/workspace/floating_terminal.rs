@@ -75,7 +75,8 @@ impl Workspace {
             let view = cx.new(|cx| TerminalView::new_local(cwd, window, cx));
             let subscription =
                 cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
-                    TerminalEvent::TitleChanged => {}
+                    // The floating shell moves no pane's folder.
+                    TerminalEvent::TitleChanged | TerminalEvent::ShellWrote => {}
                     TerminalEvent::CloseRequested => this.hide_floating_terminal(window, cx),
                     TerminalEvent::Exited => {
                         this.hide_floating_terminal(window, cx);

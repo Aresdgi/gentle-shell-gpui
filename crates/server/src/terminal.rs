@@ -106,9 +106,19 @@ impl Terminals {
         };
         match message {
             DeviceMessage::TerminalList { id } => {
-                let list: Vec<_> = sessions
+                let shells: Vec<_> = sessions
                     .iter()
-                    .map(|t| json!({"terminal": t.id, "cwd": t.cwd.display().to_string()}))
+                    .map(|t| (t.id.clone(), t.child.id(), t.cwd.clone()))
+                    .collect();
+                // The pump and other requests never wait for the system.
+                drop(state);
+                // Where each shell is now (after a `cd`), else where it opened.
+                let list: Vec<_> = shells
+                    .into_iter()
+                    .map(|(terminal, pid, opened)| {
+                        let cwd = pi_rpc::process_cwd(pid).unwrap_or(opened);
+                        json!({"terminal": terminal, "cwd": cwd.display().to_string()})
+                    })
                     .collect();
                 Ok(Some(json!({"type":"terminals", "id":id, "terminals":list})))
             }

@@ -1354,6 +1354,7 @@ impl ChangesView {
                 }
             };
             let actions_id = format!("{id}-actions");
+            let toggle_id = format!("{id}-toggle");
             h_flex()
                 .id(SharedString::from(actions_id.clone()))
                 .debug_selector(move || actions_id)
@@ -1371,7 +1372,8 @@ impl ChangesView {
                         .on_click(discard),
                 )
                 .child(
-                    ActionButton::new(SharedString::from(format!("{id}-toggle")))
+                    ActionButton::new(SharedString::from(toggle_id.clone()))
+                        .debug_selector(move || toggle_id)
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(if staged {
@@ -2456,6 +2458,120 @@ mod tests {
             Some(("fix: handle detached HEAD".into(), String::new()))
         );
         assert_eq!(parse_commit_message("\n```\n```\n"), None);
+    }
+
+    struct ChangesWorktree {
+        folder: Folder,
+        _dir: crate::TestDir,
+    }
+
+    impl ChangesWorktree {
+        fn new(files: usize) -> Self {
+            let dir = crate::TestDir::new();
+            let repo = Self {
+                folder: Folder::here(&dir.0),
+                _dir: dir,
+            };
+            repo.git(&["init", "-q", "--template=", "-b", "main"]);
+            for i in 0..files {
+                std::fs::write(repo.folder.join(format!("{i:02}.rs")), "fn main() {}\n").unwrap();
+            }
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            super::git::run(&self.folder, args).unwrap()
+        }
+
+        fn open<'a>(
+            &self,
+            cx: &'a mut gpui_kit::TestAppContext,
+        ) -> (
+            gpui_kit::Entity<ChangesView>,
+            &'a mut gpui_kit::VisualTestContext,
+        ) {
+            cx.update(gpui_kit::init);
+            let root = self.folder.path().to_path_buf();
+            let (view, cx) = cx.add_window_view(|window, cx| ChangesView::new(root, window, cx));
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.show_worktree(self.folder.clone(), false, cx)
+                });
+            });
+            cx.run_until_parked();
+            (view, cx)
+        }
+    }
+
+    #[gpui::test]
+    fn changes_git_report_scroll_replaces_the_row_under_a_stationary_pointer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+        let repo = ChangesWorktree::new(80);
+        let (_, cx) = repo.open(cx);
+        let first = cx.debug_bounds("change-Untracked-00.rs").unwrap();
+        let at = first.center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("change-Untracked-00.rs-actions").is_some());
+        assert!(cx.debug_bounds("change-Untracked-01.rs-actions").is_none());
+
+        // The wheel moves the rows, not the mouse; no click or staging.
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), -first.size.height)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        assert_eq!(cx.debug_bounds("change-Untracked-01.rs"), Some(first));
+        assert!(cx.debug_bounds("change-Untracked-00.rs-actions").is_none());
+        assert!(cx.debug_bounds("change-Untracked-01.rs-actions").is_some());
+        assert_eq!(repo.git(&["ls-files", "--cached"]), "");
+    }
+
+    #[gpui::test]
+    fn changes_git_report_opening_diffs_and_staging_use_the_clicked_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let repo = ChangesWorktree::new(2);
+        let (view, cx) = repo.open(cx);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::ChangesEvent, _| {
+                if let super::ChangesEvent::OpenDiff(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        click(cx, "change-Untracked-00.rs");
+        assert_eq!(*opened.borrow(), [repo.folder.join("00.rs")]);
+        assert_eq!(repo.git(&["ls-files", "--cached"]), "");
+
+        click(cx, "change-Untracked-00.rs-toggle");
+        assert_eq!(*opened.borrow(), [repo.folder.join("00.rs")]);
+        assert_eq!(repo.git(&["ls-files", "--cached", "-z"]), "00.rs\0");
+        assert!(cx.debug_bounds("change-Staged-00.rs").is_some());
+        assert!(cx.debug_bounds("change-Untracked-00.rs").is_none());
+
+        click(cx, "change-Untracked-01.rs");
+        assert_eq!(
+            *opened.borrow(),
+            [repo.folder.join("00.rs"), repo.folder.join("01.rs")]
+        );
+        assert_eq!(repo.git(&["ls-files", "--cached", "-z"]), "00.rs\0");
     }
 
     #[gpui::test]

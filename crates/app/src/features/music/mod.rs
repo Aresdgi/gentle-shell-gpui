@@ -20,7 +20,7 @@ mod view;
 pub use view::title_button;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::music::MusicState;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -36,6 +36,9 @@ const INACTIVE_POLL: Duration = Duration::from_secs(2);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
 /// Starting the player, or the model reading a mood, may take a while.
 const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
+/// After the user moves the volume, the player's reported value is ignored
+/// this long so an older poll can't snap the slider back.
+const VOLUME_SETTLE: Duration = Duration::from_millis(1500);
 
 /// One ctl request to run off the main thread.
 struct Request {
@@ -97,6 +100,13 @@ pub struct Music {
     volume: Entity<SliderState>,
     /// The user is dragging the volume: the player's value doesn't move it.
     sliding: bool,
+    /// A `volume` request is running: drags only update `volume_pending`.
+    volume_in_flight: bool,
+    /// The latest volume the user chose that no request carries yet.
+    volume_pending: Option<u32>,
+    /// When the user last moved the volume: answers to polls started before
+    /// it carry the old value, so the slider ignores the player for a moment.
+    volume_touched: Option<Instant>,
     /// This app started the player, so quitting the app stops it.
     started_here: bool,
     _poll: Task<()>,
@@ -132,13 +142,7 @@ impl Music {
                 };
                 this.sliding = !done;
                 let percent = value.round().clamp(0., 100.) as u32;
-                this.send(
-                    "volume",
-                    Some(percent.to_string()),
-                    None,
-                    CONTROL_TIMEOUT,
-                    cx,
-                );
+                this.set_volume(percent, cx);
             }),
             // A language chosen later: the mood field keeps the prompt it was
             // made with until it is given the new one (this view is made once
@@ -156,6 +160,9 @@ impl Music {
             mood,
             volume,
             sliding: false,
+            volume_in_flight: false,
+            volume_pending: None,
+            volume_touched: None,
             started_here: false,
             _poll: Task::ready(()),
             _job: Task::ready(()),
@@ -285,7 +292,12 @@ impl Music {
             Ok(Some(state)) => {
                 let volume = (state.volume * 100.).round();
                 let slider = self.volume.read(cx).value().start();
-                if !self.sliding && (slider - volume).abs() >= 1. {
+                let settling = self.volume_in_flight
+                    || self.volume_pending.is_some()
+                    || self
+                        .volume_touched
+                        .is_some_and(|at| at.elapsed() < VOLUME_SETTLE);
+                if !self.sliding && !settling && (slider - volume).abs() >= 1. {
                     self.volume
                         .update(cx, |s, cx| s.set_value(volume, window, cx));
                 }
@@ -334,6 +346,42 @@ impl Music {
                 )
                 .await;
             let _ = this.update_in(cx, |this, window, cx| this.apply(result, window, cx));
+        })
+        .detach();
+    }
+
+    /// The user moved the volume. Each request is a whole process (about half
+    /// a second), so a drag never queues one per step: one request runs at a
+    /// time and, when it ends, the latest value (if it changed) goes next.
+    fn set_volume(&mut self, percent: u32, cx: &mut Context<Self>) {
+        self.volume_touched = Some(Instant::now());
+        self.volume_pending = Some(percent);
+        if !self.volume_in_flight {
+            self.flush_volume(cx);
+        }
+    }
+
+    fn flush_volume(&mut self, cx: &mut Context<Self>) {
+        let Some(percent) = self.volume_pending.take() else {
+            return;
+        };
+        self.volume_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let value = percent.to_string();
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_request("volume", Some(&value), None, CONTROL_TIMEOUT) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.volume_in_flight = false;
+                this.volume_touched = Some(Instant::now());
+                if this.volume_pending.is_some() {
+                    // A newer value is waiting: this answer is already stale.
+                    this.flush_volume(cx);
+                } else {
+                    this.apply(result, window, cx);
+                }
+            });
         })
         .detach();
     }

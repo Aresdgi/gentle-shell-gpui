@@ -795,3 +795,33 @@ fn a_row_renames_its_session_file(cx: &mut TestAppContext) {
     assert_eq!(shown.as_deref(), Some("Login fixes"));
     assert!(cx.update(|_, cx| view.read(cx).renaming.is_none()));
 }
+
+/// A restored tab without a saved title is named from its session file: its
+/// name, else its first prompt; a file with neither gives no title.
+#[test]
+fn a_session_file_names_a_restored_tab() {
+    let tmp = TempDir::new("file-title");
+    let head = header("abc", "/w", "2024-12-03T14:00:00.000Z");
+    let prompted = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[head.clone(), user("u1", "Fix the relay titles\\nmore", 1)],
+    );
+    assert_eq!(
+        super::file_title(&prompted).as_deref(),
+        Some("Fix the relay titles …")
+    );
+    let named = write_session(
+        &tmp.0,
+        "b.jsonl",
+        &[
+            head.clone(),
+            user("u1", "first prompt", 1),
+            r#"{"type":"session_info","id":"i1","parentId":"u1","timestamp":"2024-12-03T14:01:00.000Z","name":"Auth fixes"}"#.to_string(),
+        ],
+    );
+    assert_eq!(super::file_title(&named).as_deref(), Some("Auth fixes"));
+    let empty = write_session(&tmp.0, "c.jsonl", &[head]);
+    assert_eq!(super::file_title(&empty), None);
+    assert_eq!(super::file_title(&tmp.0.join("missing.jsonl")), None);
+}

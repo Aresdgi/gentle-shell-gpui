@@ -58,6 +58,12 @@ impl ReviewView {
         &self.opened
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn shown_diff(&self) -> Option<&std::path::Path> {
+        self.diff.as_ref()?;
+        self.shown.as_deref()
+    }
+
     /// The review of the repository `cwd` is in, showing the first changed
     /// file's diff once its status is read. It opens at once: git names the
     /// repository's top level in the background, and the changes list comes

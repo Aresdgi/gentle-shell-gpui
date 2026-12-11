@@ -134,10 +134,18 @@ impl Workspace {
 
     // ── Workspaces ──────────────────────────────────────────────────────────
 
+    /// An agent's folder; a shell of this computer's folder as last read
+    /// from its process (after it wrote or gained focus, never here:
+    /// [`TerminalView::shell_cwd`]); else the folder the pane opened in.
+    ///
+    /// [`TerminalView::shell_cwd`]: crate::features::terminal::TerminalView::shell_cwd
     pub(super) fn pane_cwd(&self, pane: &Pane, cx: &App) -> PathBuf {
         match &pane.session {
             Some(session) => session.read(cx).cwd().clone(),
-            None => pane.cwd.clone(),
+            None => pane
+                .terminal_view()
+                .and_then(|view| view.read(cx).shell_cwd())
+                .unwrap_or_else(|| pane.cwd.clone()),
         }
     }
 
@@ -473,6 +481,14 @@ impl Workspace {
                             TerminalEvent::Exited => this.close_pane_now(id, window, cx),
                             TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
                             TerminalEvent::TitleChanged => {}
+                            // It may have moved (`cd`): the docked panels
+                            // follow the focused shell without a redraw.
+                            TerminalEvent::ShellWrote => {
+                                if this.focused_pane() == Some(id) {
+                                    this.sync_sidebar_cwd(cx);
+                                    this.sync_docked(window, cx);
+                                }
+                            }
                         }
                     },
                 )
@@ -660,6 +676,8 @@ impl Workspace {
                         }
                     }
                     TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                    // Only a shell of this computer tells it.
+                    TerminalEvent::ShellWrote => {}
                 },
             );
         self.panes
@@ -876,8 +894,8 @@ impl Workspace {
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
                     let (title, served) = (saved.title.clone(), saved.served.clone());
-                    session.update(cx, |s, _| {
-                        s.set_restored_title(title);
+                    session.update(cx, |s, cx| {
+                        s.set_restored_title(title, cx);
                         s.follow_served(served);
                     });
                 }
@@ -1058,7 +1076,11 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
-            pane.item.focus.focus(window, cx);
+            // An agent waiting on a question hands the keyboard to it.
+            match &pane.session {
+                Some(session) => session.read(cx).keyboard_target(cx).focus(window, cx),
+                None => pane.item.focus.focus(window, cx),
+            }
         } else {
             self.focus.focus(window, cx);
         }
@@ -1888,24 +1910,49 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        let leaves = tab.leaves();
+        if self.ask_remote_close(space, index, window, cx) {
+            return;
+        }
+        let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
+        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+    }
+
+    /// Close tab `index` once its unsaved files and busy agents were settled:
+    /// ask "Close anyway?" when there are any, else close it now.
+    pub(super) fn close_tab_after_checks(
+        &mut self,
+        space: usize,
+        index: usize,
+        unsaved: Vec<SharedString>,
+        busy: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if unsaved.is_empty() && busy.is_empty() {
             self.request_tab_close(space, index, window, cx);
-        } else {
-            let id = tab.id;
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                // The tab may have moved while the dialog was open.
-                let index = this
-                    .spaces
-                    .get(space)
-                    .and_then(|s| s.tabs.iter().position(|t| t.id == id));
-                if let Some(index) = index {
-                    this.request_tab_close(space, index, window, cx);
-                }
-            });
+            return;
         }
+        let Some(id) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.get(index))
+            .map(|tab| tab.id)
+        else {
+            return;
+        };
+        let then = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            // The tab may have moved while the dialog was open.
+            let index = this
+                .spaces
+                .get(space)
+                .and_then(|s| s.tabs.iter().position(|t| t.id == id));
+            if let Some(index) = index {
+                this.request_tab_close(space, index, window, cx);
+            }
+        };
+        self.confirm_close(unsaved, busy, window, cx, then);
     }
 
     fn request_tab_close(
@@ -2238,6 +2285,138 @@ mod tests {
         ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
         let tab = ws.tab().unwrap();
         (tab.id, tab.focused().unwrap())
+    }
+
+    /// Drawing never reads a shell's folder from the system (the docked
+    /// panels and new panes use the folder last read): only its writes, at
+    /// most once a second, and its focus do.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn drawing_never_reads_a_shells_folder(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        use crate::features::files::FileTreeView;
+        use crate::features::terminal::{SHELL_CWD_READS, TerminalView};
+
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-draw-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let space = Space::new("A".into(), dir.clone());
+        let (workspace, mut cx) =
+            super::super::render::tests::drawn_workspace(cx, space, 1280., 1.);
+        cx.update(|window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                // A shell that writes nothing.
+                let shell = || {
+                    let script = "exec sleep 30";
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| FileTreeView::new(dir.clone(), window, cx));
+            workspace.update(cx, |ws, cx| {
+                ws.set_sidebar(tree, window, cx);
+                ws.open_tab(PaneKind::Terminal, dir.clone(), None, None, window, cx);
+            });
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        for _ in 0..3 {
+            draw(&mut cx);
+        }
+        let reads = SHELL_CWD_READS.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            draw(&mut cx);
+            workspace.read_with(&cx, |ws, cx| ws.active_cwd(cx));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(SHELL_CWD_READS.with(std::cell::Cell::get), reads);
+    }
+
+    /// A shell of this computer that `cd`s and writes moves, with no
+    /// redraw, the docked Git and Files it is focused for (and the folder
+    /// new panes open in) to where it went, read from its process: not the
+    /// folder it opened in.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_local_terminal_after_cd_moves_the_docked_git_there(cx: &mut TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::{Entity, Focusable as _};
+
+        use crate::features::files::FileTreeView;
+        use crate::features::terminal::TerminalView;
+
+        // The shell's output comes from its PTY's thread.
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-cwd-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let space = Space::new("A".into(), dir.clone());
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        let root = dir.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                let shell = || {
+                    let script = "cd moved && echo moved && exec sleep 30";
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| FileTreeView::new(root.clone(), window, cx));
+            ws.set_sidebar(tree, window, cx);
+            ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+            *found.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        let expected = moved.canonicalize().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let followed = loop {
+            cx.run_until_parked();
+            let followed = workspace.read_with(cx, |ws, cx| {
+                (ws.sidebar_cwd.clone(), Some(ws.active_cwd(cx)))
+            });
+            if followed.0.as_ref() == Some(&expected) || Instant::now() > deadline {
+                break followed;
+            }
+            cx.executor().advance_clock(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(followed, (Some(expected.clone()), Some(expected)));
     }
 
     #[gpui::test]

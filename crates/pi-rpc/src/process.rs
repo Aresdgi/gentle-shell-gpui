@@ -1,0 +1,127 @@
+//! What a process of this computer is doing now, read from the system.
+
+use std::path::PathBuf;
+
+/// The folder process `pid` works in now (a shell's, after its `cd`), as
+/// the system tells it: Linux's `/proc/<pid>/cwd`, macOS's `proc_pidinfo`.
+/// `None` when it can't be read (the process is gone or another user's),
+/// when that folder was deleted (macOS still gives its old path), and on
+/// every other system, where callers keep the folder it started in.
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    cwd(pid).filter(|path| path.is_absolute() && path.is_dir())
+}
+
+/// Linux names a deleted folder `<path> (deleted)`: no folder to show.
+#[cfg(target_os = "linux")]
+fn cwd(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    (!path.as_os_str().as_bytes().ends_with(b" (deleted)")).then_some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn cwd(pid: u32) -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    unsafe extern "C" {
+        /// `<libproc.h>`, in libSystem.
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+    }
+    // <sys/proc_info.h>: `struct proc_vnodepathinfo` is the working
+    // folder's `vnode_info_path` (a 152-byte `vnode_info`, then its path,
+    // `MAXPATHLEN` bytes ending in NUL), then the root folder's.
+    const PROC_PIDVNODEPATHINFO: c_int = 9;
+    const VNODE_INFO: usize = 152;
+    const MAXPATHLEN: usize = 1024;
+    const SIZE: usize = 2 * (VNODE_INFO + MAXPATHLEN);
+
+    let pid = c_int::try_from(pid).ok()?;
+    let mut info = [0u8; SIZE];
+    // SAFETY: the call writes at most `SIZE` bytes into `info`.
+    let written = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            SIZE as c_int,
+        )
+    };
+    if usize::try_from(written).ok()? != SIZE {
+        return None;
+    }
+    let path = CStr::from_bytes_until_nul(&info[VNODE_INFO..VNODE_INFO + MAXPATHLEN]).ok()?;
+    Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cwd(_: u32) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+
+    /// A shell that `cd`s reports its new folder, not the one it started in;
+    /// once it is gone, nothing.
+    #[test]
+    fn a_process_reports_the_folder_it_moved_to() {
+        let dir = std::env::temp_dir().join(format!("pi-rpc-cwd-{}", std::process::id()));
+        let moved = dir.join("moved here");
+        std::fs::create_dir_all(&moved).unwrap();
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "cd \"$1\" && echo ready && exec sleep 30", "sh"])
+            .arg(&moved)
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        let pid = shell.id();
+        let found = super::process_cwd(pid);
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let gone = super::process_cwd(pid);
+        let expected = moved.canonicalize().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Some(expected));
+        assert_eq!(gone, None);
+    }
+
+    /// A shell whose folder was deleted works nowhere that can be shown:
+    /// nothing is reported (Linux would read `<path> (deleted)`).
+    #[test]
+    fn a_deleted_folder_is_not_reported() {
+        let dir = std::env::temp_dir().join(format!("pi-rpc-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "cd \"$1\" && echo ready && exec sleep 30", "sh"])
+            .arg(&dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        let found = super::process_cwd(shell.id());
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!(found, None);
+    }
+}

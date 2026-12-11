@@ -152,6 +152,9 @@ impl Tailscale {
         // Its complaints go to the server's log.
         command
             .args(args)
+            // The macOS app's binary is GUI and CLI in one: without a
+            // terminal it is the GUI unless `TAILSCALE_BE_CLI` is set.
+            .env("TAILSCALE_BE_CLI", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit());
         let (ok, out) = pi_rpc::output_within(&mut command, CLI_DEADLINE).ok_or_else(|| {
@@ -357,5 +360,25 @@ mod tests {
         let whois = json!({"Node": {"Name": "laptop.tail.ts.net."}, "UserProfile": {"ID": 1}});
         assert_eq!(parse_whois(&whois).unwrap().node, "laptop.tail.ts.net");
         assert!(parse_whois(&json!({"Node": {}})).is_err());
+    }
+
+    /// The macOS app's binary is GUI and CLI in one, and prints JSON only
+    /// when told to be the CLI.
+    #[cfg(unix)]
+    #[test]
+    fn the_tailscale_program_is_asked_to_be_a_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gss-tailnet-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("tailscale");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nif [ \"$TAILSCALE_BE_CLI\" = 1 ]; then echo '{\"BackendState\":\"Running\"}'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let answer = Tailscale { program }.json(&["status"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(answer.unwrap(), json!({"BackendState": "Running"}));
     }
 }
